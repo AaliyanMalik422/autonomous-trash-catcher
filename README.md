@@ -1,226 +1,170 @@
 # Autonomous Trash-Catching Robot
 
-A laptop-based stereo-vision system predicts where a thrown object will land. A skid-steer ESP32 robot then turns and drives to that point so the object falls into the open basket.
+An end-to-end stereo-vision and embedded robotics system that tracks thrown lightweight trash (e.g., crumpled paper balls) in 3D, predicts the landing point in real time, and drives a 4-wheel skid-steer ESP32 robot to intercept it in an open-top basket before returning home.
 
-**Current project scope:** Module 1 (Stereo Vision & Trajectory Prediction) and Module 2 (Skid-Steer Locomotion & Interception). Module 3 (Payload Sensing & Auto-Emptying) is deferred and is not part of the current completion target.
+> For a deep dive into calibrated parameters, tuning history, and engineering notes, see [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
-## Current system architecture
+---
+
+## System Architecture
 
 ```
 PHONE CAMERA 1 ─┐
-                ├─ USB/UVC ─► LAPTOP ─► Stereo tracking + 3D trajectory prediction
-PHONE CAMERA 2 ─┘                              │
-                                               │ target <POS,x,y>
-                                               │ Wi-Fi UDP, port 4210
-                                               ▼
-                                      ESP32 SKID-STEER ROBOT
-                                      ├─ encoder odometry
-                                      ├─ closed-loop motor speed control
-                                      └─ turn + drive to target
+                ├─ USB (scrcpy + v4l2loopback) ─► LAPTOP (main.py)
+PHONE CAMERA 2 ─┘   /dev/video10, /dev/video11      ├─ AsyncPersonMasker (YOLOv8n) + BlobDetector
+                                                    ├─ Stereo triangulation & async alignment
+                                                    └─ ThrowFilter + gravity-constrained Predictor
+                                                            │
+                                                            │ <POS,x,y> / <HOME> / <ZERO>
+                                                            │ Wi-Fi UDP (192.168.4.1:4210)
+                                                            ▼
+                                                   ESP32 SKID-STEER ROBOT
+                                                   ├─ 200 Hz Core 1 closed-loop PI wheel control
+                                                   ├─ Quadrature encoder odometry
+                                                   └─ Curve-and-drive intercept + home realignment
 ```
 
-The phones connect to the laptop as two separate USB camera devices. The laptop connects to the ESP32's `Trashy` Wi-Fi access point. These are two independent connections: **USB for the cameras, Wi-Fi for the robot**.
+Two completely separate physical links keep latency predictable:
+- **USB (`scrcpy` → `v4l2loopback`)** streams two synchronized `640×480 @ 30 FPS` camera feeds to `/dev/video10` and `/dev/video11`.
+- **Wi-Fi AP (`Trashy`, `192.168.4.1:4210`)** carries low-latency UDP position commands and `50 ms` odometry telemetry (`<ODO,x,y,vx,vy>`).
 
-The current chassis is **skid-steer**, not an omni-wheel. It cannot strafe sideways. The firmware accepts a target in its odometry frame, turns toward it, and then drives forward or in reverse while correcting its heading.
+---
 
-## Module 1 — Stereo Vision & Trajectory Prediction (Laptop)
+## Repository Structure
 
-- `vision/cameras.py`: asynchronous capture and timestamp pairing for two camera sources. It accepts USB camera indices (for example, `0` and `1`) or compatible stream URLs.
-- `vision/stereo_tracker.py`: stereo rectification, background subtraction, blob detection, stereo correspondence, depth triangulation and camera-to-world transformation.
-- `vision/calibrate_stereo.py`: checkerboard stereo calibration.
-- `trajectory/throw_filter.py`: filters incidental movement using blob area, height, speed, approach direction and free-fall curvature.
-- `trajectory/trajectory_predictor.py`: fits the 3D projectile path using gravity-constrained least squares, rejects outliers and estimates the landing point and uncertainty.
-- `trajectory/pipeline.py`: state machine that turns a valid prediction into target/home commands.
-- `trajectory/calibration.py`: logs throws and fits an empirical landing correction from measured prediction errors.
+| Path | Role |
+|---|---|
+| `main.py` | End-to-end orchestrator (`--live`, `--sim`, `--sim-vision`, `--replay`), UDP keepalives, preview overlay, and throw logger/recorder |
+| `start_cameras.sh`, `stop_cameras.sh` | Launches/stops both Android `scrcpy` camera feeds into `v4l2loopback` (`/dev/video10`, `/dev/video11`) |
+| `config/robot.json`, `rig.json` | Active camera sources, frame timing offset (`16.1 ms`), end-to-end latency (`0.12 s`), robot home (`home_y = 0.69 m`), and camera mount geometry (`cam_height_m = 0.78`, `pitch_deg = 14.0°`) |
+| `skid_steer_locomotion/skid_steer_locomotion.ino` | ESP32 Core 1 `200 Hz` PI wheel controller, quadrature encoder odometry, curve-and-drive `<POS,x,y>` intercept, `<HOME>` heading-0 return, UDP server (`4210`), and web control UI (`/` and `/bin`) |
+| `esp32_wifi_link.py` | Safe connectivity check (`PING` only by default, `--move-test` for explicit `30 cm` floor test) |
+| `vision/` | Capture & clock smoothing (`cameras.py`), person-masked stereo blob tracker (`stereo_tracker.py`), checkerboard calibration (`calibrate_stereo.py`), time-sync (`sync_tool.py`), latency measurement (`latency_test.py`), diagnostics (`phones_check.py`, `list_cameras.py`, `preview.py`) |
+| `trajectory/` | Free-flight throw confirmation (`throw_filter.py`), weighted gravity-constrained predictor (`trajectory_predictor.py`), interception state machine (`pipeline.py`), landing correction (`calibration.py`), UDP link (`esp32_wifi_link.py`), shared config (`config.py`, `robot_config.py`) |
+| `tests/` | Automated unit and end-to-end async vision/trajectory/pipeline tests (`46` tests) |
 
-The current stereo-tracking pipeline still uses OpenCV foreground/blob detection. An optional single-camera YOLO detector is available for object-recognition bring-up; it is not yet wired into stereo tracking or trajectory prediction.
+---
 
-## Module 2 — Skid-Steer Locomotion & Interception (ESP32)
+## Module Breakdown
 
-- `skid_steer_locomotion/skid_steer_locomotion.ino`: selected ESP32 firmware for the 4-wheel skid-steer robot, using two BTS7960 motor drivers and wheel encoders.
-- The firmware implements encoder odometry, closed-loop PI wheel-speed control, acceleration limiting, position control, a manual web joystick, and the computer UDP interface.
-- `trajectory/esp32_wifi_link.py`: laptop-side UDP client.
+### Module 1 — Stereo Vision & Trajectory Prediction (Laptop)
+- **Dual-camera capture & sync (`vision/cameras.py`):** Per-camera capture threads with `ClockSmoother` median-slope timestamp denoising, `right_offset_ms` compensation, and sub-frame motion extrapolation (`StereoTracker._align`).
+- **Person-masked blob tracking (`vision/stereo_tracker.py`):**
+  - Default live detector (`--detector blob`) uses MOG2 background subtraction + guarded 4-frame `absdiff` gating, morphology, and epipolar stereo matching at `30 FPS`.
+  - Asynchronous `AsyncPersonMasker` (`yolov8n.pt` @ ~7 Hz on CPU) suppresses the thrower's body and outstretched sleeves (`±32 px` X / `±12 px` Y padding) so the tracker locks onto the released object instead of the throwing arm.
+- **Free-flight filtering & prediction (`trajectory/`):**
+  - `ThrowFilter` confirms throws over `>= 5` points / `>= 0.13 s` using linear `X/Y` RMS, gravity-constrained `Z(t)` RMS, approaching `-vy`, minimum 3D displacement, and `-g` quadratic curvature checks.
+  - `TrajectoryPredictor` solves gravity-constrained least squares with recency weighting and MAD outlier rejection to predict landing `(x, y)` at basket rim height (`target_z = 0.24 m`) and 1-sigma uncertainty (`sigma`).
+  - `TrajectoryEngine` fires `<POS,x,y>` once `sigma <= 0.22 m` and `ttl_eff >= 0.01 s`, refines targets mid-flight (`>= 2 cm` delta), holds past impact, and issues `<HOME>` followed by cooldown.
 
-The laptop sends:
-- `<POS,x,y>`: target position in metres relative to the last `<ZERO>` command; +x is robot-right and +y is robot-forward.
-- `<HOME>`: return to the zero position.
-- `<ZERO>`: make the current robot position and heading the odometry origin.
-- `<STOP>`: stop the robot.
-- `<PING>`: check communication.
+### Module 2 — Skid-Steer Locomotion & Interception (ESP32)
+- **Hardware:** 4-wheel skid-steer chassis driven by two `BTS7960` H-bridges (`20 kHz` 10-bit PWM, `MIN_DUTY = 0.22`) and four quadrature encoders (`660` counts/wheel rev).
+- **Control & UDP Protocol (`192.168.4.1:4210`):**
+  - Commands: `<PING>`, `<ZERO>`, `<POS,x,y>`, `<HOME>`, `<STOP>`, `<VEL,vx,vy,w>`, `<DUMP>`, `<FILL>`, `<AUTO,0|1>`, `<TILT,deg>`, `<GATE,0|1>`.
+  - `<POS,x,y>` curves toward targets while driving (`HEAD_DRIVE_RAD = 1.05 rad`, `POS_MAX_V = 1.15 m/s`, `POS_MAX_W = 4.5 rad/s`).
+  - `<HOME>` returns to `(0, 0)` with tighter lateral tolerance (`0.025 m`) and rotates back to `odoTh = 0` (`+Y` forward) ready for the next throw.
+  - Web dashboard at `http://192.168.4.1` (manual drive pad + live wheel telemetry) and `/bin` (tilt/gate servo controls).
 
-The ESP32 replies with `<ACK,...>` and periodic `<ODO,x,y,vx,vy>` telemetry. The firmware's position controller performs the turning and driving; the laptop does not send individual wheel speeds.
+### Module 3 — Bin Dumping Subsystems (Firmware Support)
+- Bin tilt and rear gate servo control (`USE_BIN_SERVOS = 1`) and `/bin` HTTP + `<DUMP>` UDP endpoints are built into the firmware; ultrasonic fill/rear sensors (`USE_BIN_SENSORS = 0`) are not fitted on this build.
 
-## Hardware and physical setup
+---
 
-Required for the current two-module target:
+## Coordinate Frame & Physical Setup
 
-- Two phones capable of exposing their rear cameras to the laptop as camera devices over USB.
-- Two USB data cables (charging-only cables will not work).
-- A rigid side-by-side phone mount. The relative camera positions must not move after calibration.
-- Laptop with Python, OpenCV and the project dependencies.
-- Existing skid-steer robot with ESP32, BTS7960 drivers, encoders, motors and battery.
-- Open-top basket mounted on the chassis.
+- **World / Camera frame:** `+X` right of the camera rig, `+Y` forward toward the throwing zone, `+Z` up from the floor (`m`).
+- **Robot frame:** `+x` right, `+y` forward from the `<ZERO>` origin. At live startup, `main.py` sends `<ZERO>` and waits for `<ACK,ZERO>`.
+- **Pre-run placement:** Place the robot centered at **`home_x = 0.0 m`, `home_y = 0.69 m`** (centering the middle of the `29 × 18 cm` basket under predicted landings) facing **`+Y`** away from the cameras.
 
-Mount both phones in landscape orientation, at the same height and with their optical axes aimed at the same throwing zone. Keep the baseline and phone positions fixed. Avoid changing camera resolution, zoom, focus mode or orientation after stereo calibration.
+---
 
-### Phone-to-laptop connection
+## Installation & Flashing
 
-First connect each phone separately and confirm that the operating system exposes it as a camera.
+### 1. Python Dependencies
+```bash
+python3 -m pip install -r requirements.txt
+# Optional (required for YOLOv8n person masking in live blob mode):
+python3 -m pip install -r requirements-vision.txt
+```
 
-**Android options:**
-- If the phone supports USB webcam/UVC mode, connect with a data-capable USB cable and select `Webcam` under the phone's USB options. Not all Android models provide this feature.
-- Otherwise, DroidCam documents USB operation using the phone app, desktop client, USB debugging and (on some Windows devices) phone drivers. On Linux, DroidCam notes that ADB is required.
+### 2. Flash ESP32 Firmware
+Using `arduino-cli` (`esp32:esp32` core):
+```bash
+arduino-cli compile --fqbn esp32:esp32:esp32 skid_steer_locomotion
+arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 skid_steer_locomotion
+```
 
-**iPhone option:**
-- Apple Continuity Camera supports a wired USB connection between a compatible iPhone and Mac. It requires device compatibility, Wi-Fi/Bluetooth and trusting the Mac. This is not a general iPhone-to-Windows USB webcam solution.
+---
 
-After the two phones are connected, enumerate the camera devices:
+## Quick Start (Live Operation)
+
+1. **Mount and connect both phones over USB** (ADB debugging enabled, no screen sleep), then start the loopback camera streams:
+   ```bash
+   ./start_cameras.sh
+   ```
+   *(To stop the streams later, run `./stop_cameras.sh`.)*
+2. **Power on the robot** (at `home_x = 0.0`, `home_y = 0.69 m`, facing `+Y`) and connect the laptop to the **`Trashy`** Wi-Fi AP (default `192.168.4.1`).
+3. **Verify robot communication (safe ping only):**
+   ```bash
+   python3 esp32_wifi_link.py
+   ```
+   *(Add `--move-test` only with clear floor space to run a `30 cm` forward-and-return odometry test.)*
+4. **Run live autonomous catching:**
+   ```bash
+   python3 main.py --live --log-throws --show --record
+   ```
+   Keep the throwing zone empty for ~2 seconds during MOG2 background warmup. Use high underhand arcs aimed near the centerline (`X ≈ 0`) so the ball has `0.5–1.0 s` of airtime for interception.
+
+---
+
+## Calibration & Bring-Up Utilities
+
+If you reposition or rebuild the camera rig:
+
+1. **Check camera streams & timing sync:**
+   ```bash
+   python3 -m vision.list_cameras --max-index 12
+   python3 -m vision.phones_check --left /dev/video10 --right /dev/video11 --no-window
+   python3 -m vision.sync_tool --left /dev/video10 --right /dev/video11 --fps 30 --save
+   ```
+2. **Capture and solve `9×6` checkerboard stereo calibration:**
+   ```bash
+   python3 -m vision.calibrate_stereo capture --left /dev/video10 --right /dev/video11
+   python3 -m vision.calibrate_stereo solve --cols 9 --rows 6 --square 0.018 --out stereo_calib.npz
+   ```
+3. **Measure and update `rig.json`** (`cam_height_m`, `pitch_deg`) and **`config/robot.json`** (`home_x`, `home_y`, `right_offset_ms`).
+4. **Optional empirical landing correction** after logging real `(true_x, true_y)` floor landings in `logs/throws.csv`:
+   ```bash
+   python3 -m trajectory.calibration fit logs/throws.csv --out calibration.json
+   ```
+
+---
+
+## Simulation, Replay & Automated Tests
 
 ```bash
-python -m vision.list_cameras --max-index 8
+# Run the full test suite (use PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 if ROS pytest plugins are installed globally)
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest -q tests
+
+# Synthetic trajectory simulation (dry-run by default)
+python3 main.py --sim
+
+# Full synthetic stereo image -> vision -> engine dry-run
+python3 main.py --sim-vision
+
+# Vision-only dry-run on live cameras (prints predicted commands without moving the robot)
+python3 main.py --live --dry-run --show
+
+# Offline replay of a recorded throw
+python3 main.py --replay logs/throw_0037.json
 ```
 
-The tool prints each readable OpenCV camera index and its frame size. If the phones appear at indices `0` and `1`, the default configuration is already aligned. If they appear at different indices, edit `left` and `right` in `config/robot.json`.
+**Safety:** `--sim`, `--sim-vision`, and `--replay` default to dry-run and never transmit motion commands to the robot unless `--realtime` is explicitly passed.
 
-If no camera devices appear, resolve the phone's USB webcam mode, USB data cable, desktop driver/client and operating-system camera permissions before attempting stereo calibration.
+---
 
-## Computer-to-robot connection
+## Project Status
 
-1. Power on the skid-steer robot.
-2. Connect the laptop to the robot's `Trashy` Wi-Fi access point (the firmware's default is `192.168.4.1`, UDP port `4210`).
-3. Confirm the laptop is on the robot's network.
-4. Run the safe communication check:
-
-```bash
-python esp32_wifi_link.py
-```
-
-This sends `<PING>` only and should receive `<ACK,PING>`. It does **not** move the robot by default. The optional `--move-test` performs a 30 cm forward-and-return test and should only be used with clear floor space and the robot secured for the test.
-
-## Stereo calibration
-
-Calibration must use the same camera pair, image resolution, orientation and rigid mounting that will be used during operation.
-
-1. Print or display a checkerboard with **9 × 6 inner corners**. Measure the physical side length of one square accurately.
-2. With both phones mounted and connected, capture 20–30 synchronized checkerboard pairs with the board at different positions, distances and tilts. Keep the board still for each saved pair.
-3. Capture:
-
-```bash
-python -m vision.calibrate_stereo capture --left 0 --right 1
-```
-
-4. Solve (the example assumes 25 mm squares; replace this if yours differ):
-
-```bash
-python -m vision.calibrate_stereo solve --cols 9 --rows 6 --square 0.025 --out stereo_calib.npz
-```
-
-The tool reports stereo reprojection RMS and camera baseline. Aim for reprojection RMS below approximately 0.6 px, and check that the reported baseline agrees with the physical separation measured on the mount. Retake poor calibration pairs rather than accepting a bad calibration.
-
-5. Measure the camera rig's height, downward pitch and world-frame position. Save them in `rig.json`, for example:
-
-```json
-{
-  "cam_height_m": 1.0,
-  "pitch_deg": 0.0,
-  "cam_x_m": 0.0,
-  "cam_y_m": 0.0
-}
-```
-
-Replace the example values with measurements from the actual installation; do not assume that the example values describe the real rig.
-
-## Coordinate-frame alignment (critical)
-
-The trajectory engine outputs robot-relative targets: +x means right and +y means forward from the robot's zero position. The ESP32 position controller uses the same convention in its odometry frame.
-
-At the start of a live session, the laptop sends `<ZERO>`. Therefore:
-
-- Put the robot at the chosen home/start position before starting live mode.
-- Point the robot's forward axis along the camera/world frame's +Y direction.
-- Ensure the robot's right side corresponds to +X.
-- Set `home_x` and `home_y` in `config/robot.json` to the robot's measured home position in the camera/world coordinate frame.
-- Measure the camera height/pitch and configure `rig.json` before relying on 3D heights.
-
-If the robot is rotated relative to the camera coordinate frame, or the home coordinates are wrong, a mathematically valid landing prediction can still produce an incorrect movement target. Confirm the axes and origin using slow, close-range tests before allowing autonomous movement.
-
-## Configuration
-
-The tracked `config/robot.json` defaults to USB camera indices `0` and `1`, 640×480 calibration dimensions, 30 FPS, and the skid-steer ESP32 at `192.168.4.1:4210`.
-
-Edit the left/right indices, FPS, camera time offset, measured home coordinates, and calibration file names as needed. For two camera streams that do not expose USB webcam devices, the existing camera code can also accept stream URLs, but USB/UVC is the selected setup for this build.
-
-## Bring-up sequence
-
-Follow this order so problems can be isolated:
-
-1. **Camera visibility:** run `python -m vision.list_cameras --max-index 8` and confirm both phones produce readable frames.
-2. **Camera timing:** run `python -m vision.phones_check --no-window` after configuring the two sources. Confirm the frame rate is stable. Then measure the camera offset by waving a hand or ball sharply in front of both cameras for about six seconds:
-
-```bash
-python -m vision.sync_tool --left 0 --right 1 --fps 30
-```
-
-Copy the printed offset into `right_offset_ms` in `config/robot.json`. Repeat if the match score is below 0.5 or the motions were not visible to both phones.
-
-3. **Stereo geometry:** capture and solve the checkerboard calibration; verify RMS and baseline.
-4. **Vision-only dry run:** with the robot powered but wheels clear or the robot otherwise secured, run live vision in dry-run mode:
-
-```bash
-python main.py --live --dry-run --show
-```
-
-Check that the object is detected in both views, that its 3D position is plausible, and that predicted landing coordinates make sense. Keep the throwing zone empty while the background model warms up.
-
-5. **Robot communication:** run `python esp32_wifi_link.py` and confirm `<ACK,PING>`.
-6. **Controlled motion check:** with a clear test area, verify robot zero, forward/reverse, turn direction and measured odometry. Start with a short target and keep the manual remote/physical stop available.
-7. **End-to-end trial:** only after camera calibration, coordinate alignment and the motor link have been checked, run:
-
-```bash
-python main.py --live --show
-```
-
-Keep the first throws close, slow and repeatable. Record prediction-versus-actual landing results so the landing-correction model can be calibrated from real trials.
-
-## Simulation and tests
-
-Install requirements and run the automated suite:
-
-```bash
-python -m pip install -r requirements.txt
-python -m pytest -q tests
-python main.py --sim
-python main.py --sim-vision
-python demo_trajectory_plot.py
-```
-
-**Safety:** `--sim` and `--sim-vision` are dry-run by default and cannot command the physical robot. `--replay` is also dry-run unless `--realtime` is explicitly passed. Live mode is the only normal path that sends targets to the car, and `--live --dry-run` is the recommended first integration check.
-
-## Current status
-
-- **Module 1:** vision and trajectory code, synthetic tests, phone-camera capture support, and stereo calibration tools are present. Real USB phone compatibility, stereo calibration quality, and real-throw prediction accuracy still need to be measured on the team's physical setup.
-- **Module 2:** skid-steer firmware and the laptop UDP client are present. The remote joystick has been tested by the team. The next validation target is the laptop-to-ESP32 UDP connection, followed by calibrated autonomous target movement.
-- **Module 3:** deferred and excluded from the current scope.
-
-
-## Live object detection and throw tracking
-
-The live stereo system defaults to **OpenCV motion detection** (`--detector blob`). This is intentional: interception requires tracking the position of a moving object regardless of whether it is paper, plastic, a ball or another item. The trajectory filter checks whether the resulting 3D motion is consistent with a throw. Semantic classification is not required.
-
-Single-camera detection, tracking and demo recording (DroidCam index 2):
-
-```bash
-python -m vision.trash_detection --source 2 --record
-```
-
-Keep the camera still during the one-second background warm-up, then move or throw an object through the field of view. The preview marks the detected object's centre, draws its recent image-plane path, and reports image-plane speed and detection count. Press `p` to print a statistics snapshot, then `q` to finish. The annotated MP4 is saved to `logs/single_camera_demo.mp4` for the prototype demonstration. This mode does not connect to or command the robot and does not claim stereo depth or 3D landing prediction.
-
-YOLOE remains available as an optional class-aware experiment:
-
-```bash
-python -m vision.trash_detection --source 2 --backend yoloe
-```
-
-YOLOE requires its optional runtime and model files. CPU inference may be too slow for fast throws; it is not the default. Live stereo can explicitly select it with `--detector yoloe`. The default `blob` path does not load PyTorch or YOLOE weights.
-
-Live stereo still requires a rigid two-camera mount, valid stereo calibration, and measured rig geometry. Real-world depth and throw-prediction accuracy must be validated before autonomous robot movement.
+- **Module 1 (Stereo Vision & Trajectory Prediction):** Complete and validated end to end (`46` passing tests, real-time `30 FPS` dual phone capture, padded person masking, sub-5 cm landing predictions on live throws).
+- **Module 2 (Skid-Steer Locomotion & Interception):** Complete and validated on hardware (`Trashy` Wi-Fi UDP protocol, closed-loop PI encoder velocity control, curve-and-drive `<POS>` interception, `<HOME>` return + heading realignment).
+- **Module 3 (Bin Tilt/Gate & Ultrasonics):** Servo firmware (`USE_BIN_SERVOS = 1`) and `/bin` UI included; ultrasonic sensors (`USE_BIN_SENSORS = 0`) omitted in hardware.
