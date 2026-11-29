@@ -107,30 +107,36 @@ class TrajectoryEngine:
         valid, buf = self.filter.process_frame(pkt)
 
         if self.state == ACTIVE:
-            if self.filter.last_reason.startswith("reconsidered"):
-                # turned out not to be a throw after all -> abort and go home
-                return self._finish(t)
             if not valid:
                 return None
             return self._refine(buf, t)
 
         # IDLE / TRACKING
         if not valid:
-            self.state = TRACKING if buf else IDLE
+            if buf:
+                if self.state == IDLE:
+                    self._t_start = buf[0]["timestamp"]
+                self.state = TRACKING
+            else:
+                self.state = IDLE
             return None
         if self.state == IDLE:
             self.state = TRACKING
-            self._t_start = buf[0]["timestamp"]
+        self._t_start = buf[0]["timestamp"]
         pred = self.predictor.predict(buf)
         if pred is None:
             return None
         self.last_prediction = pred
         ttl_eff = pred.t_impact - t - e.latency_s
         if ttl_eff < e.min_ttl_s:
-            # too late to do anything useful; wait for the next throw
-            self.state = COOLDOWN
-            self._t_cooldown_end = t + e.cooldown_s
+            # too late to do anything useful; clear track immediately (no cooldown unless robot moved)
+            self.state = IDLE
             self.filter.reset()
+            return None
+        if pred.sigma > e.max_sigma_m:
+            return None
+        f = self.cfg.filt
+        if f.approach_sign * pred.vy < f.min_approach_speed:
             return None
         if pred.sigma > e.send_sigma_m and (t - self._t_start) < e.max_wait_s:
             return None
@@ -155,7 +161,8 @@ class TrajectoryEngine:
         self.last_prediction = pred
         self._t_impact = pred.t_impact
         ttl_eff = pred.t_impact - t - e.latency_s
-        if ttl_eff < e.min_ttl_s:
+        f = self.cfg.filt
+        if ttl_eff < e.min_ttl_s or pred.sigma > e.max_sigma_m or f.approach_sign * pred.vy < f.min_approach_speed:
             return None
         cmd = self._make_command(pred, ttl_eff)
         if self._sent_xy is not None:

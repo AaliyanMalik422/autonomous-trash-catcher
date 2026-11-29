@@ -19,7 +19,7 @@ PHONE CAMERA 2 ─┘                              │
                                       └─ turn + drive to target
 ```
 
-The phones connect to the laptop as two separate USB camera devices. The laptop connects to the ESP32's `TrashBot` Wi-Fi access point. These are two independent connections: **USB for the cameras, Wi-Fi for the robot**.
+The phones connect to the laptop as two separate USB camera devices. The laptop connects to the ESP32's `Trashy` Wi-Fi access point. These are two independent connections: **USB for the cameras, Wi-Fi for the robot**.
 
 The current chassis is **skid-steer**, not an omni-wheel. It cannot strafe sideways. The firmware accepts a target in its odometry frame, turns toward it, and then drives forward or in reverse while correcting its heading.
 
@@ -87,7 +87,7 @@ If no camera devices appear, resolve the phone's USB webcam mode, USB data cable
 ## Computer-to-robot connection
 
 1. Power on the skid-steer robot.
-2. Connect the laptop to the robot's `TrashBot` Wi-Fi access point (the firmware's default is `192.168.4.1`, UDP port `4210`).
+2. Connect the laptop to the robot's `Trashy` Wi-Fi access point (the firmware's default is `192.168.4.1`, UDP port `4210`).
 3. Confirm the laptop is on the robot's network.
 4. Run the safe communication check:
 

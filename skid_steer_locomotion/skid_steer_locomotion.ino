@@ -73,7 +73,7 @@
 constexpr uint32_t PWM_FREQ_HZ  = 20000;
 constexpr uint8_t  PWM_RES_BITS = 10;
 constexpr uint32_t PWM_MAX      = (1u << PWM_RES_BITS) - 1;
-constexpr float    MIN_DUTY     = 0.08f;   // duty to overcome stiction (tune)
+constexpr float    MIN_DUTY     = 0.22f;   // duty to overcome 4WD skid-steer stiction on floor
 constexpr float    MAX_DUTY     = 1.0f;    // lower (e.g. 0.8) to cap motor current
 
 // ---- Geometry ----
@@ -85,9 +85,9 @@ constexpr float HALF_TRACK     = 0.23f;   // calibrated from spin test (geometri
 
 // ---- Performance limits ----
 constexpr float MAX_WHEEL_MPS  = 1.2f;     // wheel surface speed at full duty, loaded
-constexpr float MAX_LIN_ACCEL  = 5.0f;     // m/s^2 (about 0.25 s to full speed)
-constexpr float MAX_LIN_DECEL  = 6.0f;     // m/s^2
-constexpr float MAX_ANG_ACCEL  = 20.0f;    // rad/s^2
+constexpr float MAX_LIN_ACCEL  = 8.0f;     // m/s^2 (snappy catch acceleration)
+constexpr float MAX_LIN_DECEL  = 8.0f;     // m/s^2
+constexpr float MAX_ANG_ACCEL  = 30.0f;    // rad/s^2
 
 // ---- Control loop ----
 constexpr uint32_t CONTROL_PERIOD_US = 5000;   // 200 Hz
@@ -95,15 +95,15 @@ constexpr uint32_t CMD_TIMEOUT_MS    = 250;    // no command for this long -> ra
 
 // ---- Position control (<POS,x,y>) ----
 constexpr float    POS_TOL_M       = 0.02f;   // arrived when closer than this
-constexpr float    LAT_TOL_M       = 0.06f;   // target this close to the car's own line -> just drive straight
-constexpr float    POS_MAX_V       = 0.9f;    // m/s while going to a point
-constexpr float    POS_MAX_W       = 3.0f;    // rad/s while turning toward a point
-constexpr float    K_HEAD          = 4.0f;    // turn rate per radian of heading error
-constexpr float    HEAD_DRIVE_RAD  = 0.35f;   // may drive while heading error is below this (~20 deg)
-constexpr uint32_t POS_TIMEOUT_MS  = 3000;    // no new <POS> for this long -> stop
+constexpr float    LAT_TOL_M       = 0.09f;   // target this close to the car's own line -> just drive straight (matches +/-9cm basket width)
+constexpr float    POS_MAX_V       = 1.15f;   // m/s while going to a point
+constexpr float    POS_MAX_W       = 4.5f;    // rad/s while turning toward a point
+constexpr float    K_HEAD          = 6.0f;    // turn rate per radian of heading error
+constexpr float    HEAD_DRIVE_RAD  = 1.05f;   // curve while moving below ~60 deg instead of pausing to spin in place
+constexpr uint32_t POS_TIMEOUT_MS  = 4000;    // no new <POS>/<HOME> for this long -> stop
 constexpr float KP = 0.6f;
 constexpr float KI = 4.0f;
-constexpr float I_LIMIT = 0.3f;
+constexpr float I_LIMIT = 0.5f;
 constexpr float VEL_FILTER_ALPHA = 0.4f;
 
 // ---- Encoders ----
@@ -164,6 +164,7 @@ static float odoX = 0, odoY = 0, odoTh = 0;     // m, m, rad (theta CCW from +Y)
 static float odoVx = 0, odoVy = 0;
 static float posTx = 0, posTy = 0;
 static uint32_t lastPosMs = 0;
+static volatile bool posAlignHome = false;
 static volatile bool binBusy = false;      // true while a dump sequence runs (car is held still)
 
 static float integ[NUM_SIDES]    = {0};
@@ -253,34 +254,47 @@ static float wrapPi(float a) {
   return a;
 }
 
-// Sets tgtY / tgtW to move toward (posTx, posTy). Forward = (-sin th, cos th).
-static void positionStep() {
-  const float dx = posTx - odoX, dy = posTy - odoY;
+// Sets outY / outW to move toward (tx, ty). Forward = (-sin th, cos th).
+static void positionStep(float tx, float ty, bool alignHome, float &outY, float &outW) {
+  const float dx = tx - odoX, dy = ty - odoY;
   const float c = cosf(odoTh), s = sinf(odoTh);
   const float proj = -dx * s + dy * c;     // distance along the car's forward axis
   const float lat  =  dx * c + dy * s;     // distance along the car's right axis
   const float dist = sqrtf(dx * dx + dy * dy);
 
-  if (dist < POS_TOL_M) { tgtY = 0; tgtW = 0; return; }
-
   const float aBrake = 0.6f * MAX_LIN_DECEL;
-  if (fabsf(lat) < LAT_TOL_M || dist < 0.10f) {
-    // On the car's line (or very close): drive straight, forward or reverse
-    if (fabsf(proj) < POS_TOL_M) { tgtY = 0; tgtW = 0; return; }
-    const float v = fminf(POS_MAX_V, sqrtf(2.0f * aBrake * fabsf(proj)));
-    tgtY = (proj >= 0) ? v : -v;
-    tgtW = 0;
+  const float latTol = alignHome ? 0.025f : LAT_TOL_M;
+  const float closeR = alignHome ? 0.05f  : 0.10f;
+  const bool arrived = (dist < POS_TOL_M) || ((fabsf(lat) < latTol || dist < closeR) && fabsf(proj) < POS_TOL_M);
+  if (arrived) {
+    if (alignHome) {
+      const float thErr = wrapPi(-odoTh);
+      if (fabsf(thErr) > 0.08f) {
+        outY = 0;
+        outW = constrain(K_HEAD * thErr, -POS_MAX_W, POS_MAX_W);
+        return;
+      }
+    }
+    outY = 0; outW = 0;
     return;
   }
 
-  // Off the line: turn toward the target (reverse allowed), then drive
+  if (fabsf(lat) < latTol || dist < closeR) {
+    // On the car's line (or very close): drive straight, forward or reverse
+    const float v = fminf(POS_MAX_V, sqrtf(2.0f * aBrake * fabsf(proj)));
+    outY = (proj >= 0) ? v : -v;
+    outW = 0;
+    return;
+  }
+
+  // Off the line: turn toward the target (reverse allowed), curving in once within HEAD_DRIVE_RAD
   const float bearing = atan2f(-dx, dy);
   float err = wrapPi(bearing - odoTh);
   float dir = 1.0f;
   if (fabsf(err) > PI / 2) { err = wrapPi(err + PI); dir = -1.0f; }
-  tgtW = constrain(K_HEAD * err, -POS_MAX_W, POS_MAX_W);
-  if (fabsf(err) > HEAD_DRIVE_RAD) tgtY = 0;
-  else tgtY = dir * fminf(POS_MAX_V, sqrtf(2.0f * aBrake * dist)) * (1.0f - fabsf(err) / HEAD_DRIVE_RAD);
+  outW = constrain(K_HEAD * err, -POS_MAX_W, POS_MAX_W);
+  if (fabsf(err) > HEAD_DRIVE_RAD) outY = 0;
+  else outY = dir * fminf(POS_MAX_V, sqrtf(2.0f * aBrake * dist)) * (1.0f - 0.6f * fabsf(err) / HEAD_DRIVE_RAD);
 }
 
 static void controlStep(float dt) {
@@ -300,36 +314,35 @@ static void controlStep(float dt) {
   const float thMid = odoTh + 0.5f * dTh;
   odoX  += -dS * sinf(thMid);
   odoY  +=  dS * cosf(thMid);
-  odoTh += dTh;
+  odoTh = wrapPi(odoTh + dTh);
   if (binBusy) { mode = MODE_VEL; tgtY = tgtW = 0; lastCmdMs = millis(); }
   const Mode curMode = mode;
   const float snapTx = posTx, snapTy = posTy;
   const uint32_t posMs = lastPosMs;
+  const bool snapAlignHome = posAlignHome;
   portEXIT_CRITICAL(&stateMux);
 
   const float sideMps[NUM_SIDES] = { dL / dt, dR / dt };
 
-  // 1) Position mode computes the velocity target itself
+  // 1) Position mode computes the velocity target locally without racing Core 0 state
+  float ty = 0, tw = 0;
   if (curMode == MODE_POS) {
     if (millis() - posMs > POS_TIMEOUT_MS) {
       portENTER_CRITICAL(&stateMux);
       mode = MODE_VEL;
       portEXIT_CRITICAL(&stateMux);
-      tgtY = tgtW = 0;
     } else {
-      posTx = snapTx; posTy = snapTy;
-      positionStep();
-      desaturate(tgtY, tgtW);
+      positionStep(snapTx, snapTy, snapAlignHome, ty, tw);
+      desaturate(ty, tw);
     }
-    lastCmdMs = millis();                  // position mode is not subject to the 150 ms failsafe
+  } else {
+    // Failsafe: stale velocity command -> target zero (still decelerates through the limiter)
+    portENTER_CRITICAL(&stateMux);
+    ty = tgtY; tw = tgtW;
+    const uint32_t cmdMs = lastCmdMs;
+    portEXIT_CRITICAL(&stateMux);
+    if (millis() - cmdMs > CMD_TIMEOUT_MS) { ty = tw = 0; }
   }
-
-  // Failsafe: stale velocity command -> target zero (still decelerates through the limiter)
-  portENTER_CRITICAL(&stateMux);
-  float ty = tgtY, tw = tgtW;
-  const uint32_t cmdMs = lastCmdMs;
-  portEXIT_CRITICAL(&stateMux);
-  if (millis() - cmdMs > CMD_TIMEOUT_MS) { ty = tw = 0; }
 
   // 2) Acceleration limiting on the chassis velocity
   slewScalar(curY, ty, (fabsf(ty) < fabsf(curY)) ? MAX_LIN_DECEL : MAX_LIN_ACCEL, dt);
@@ -419,7 +432,7 @@ constexpr char STA_SSID[] = "";
 constexpr char STA_PASS[] = "";
 constexpr uint16_t UDP_PORT = 4210;        // computer sends "y,w" here (both -1..1)
 
-constexpr char AP_SSID[] = "TrashBot";
+constexpr char AP_SSID[] = "Trashy";
 constexpr char AP_PASS[] = "12345678";     // at least 8 characters; change it
 constexpr uint8_t AP_CHANNEL = 1;          // fixed WiFi channel: try 1, 6 or 11 and keep the most stable one
 constexpr uint8_t AP_MAX_CLIENTS = 3;      // phone + laptop + spare
@@ -459,7 +472,7 @@ body{margin:0;background:#111;color:#eee;font-family:sans-serif;text-align:cente
 .b{background:#333;border-radius:16px;font-size:34px;display:flex;align-items:center;justify-content:center;touch-action:none}
 .b.on{background:#4a9}
 </style></head><body>
-<h3>TrashBot</h3>
+<h3>Trashy</h3>
 <div class="pad">
 <div class="b" id="bu" style="grid-column:2;grid-row:1">&#9650;&#xFE0E;</div>
 <div class="b" id="bl" style="grid-column:1;grid-row:2">&#9664;&#xFE0E;</div>
@@ -832,12 +845,14 @@ static void handleCmd(char *body) {
   } else if (!strcmp(cmd, "POS")) {          // <POS,x,y> relative to ZERO point
     portENTER_CRITICAL(&stateMux);
     posTx = a[0]; posTy = a[1];
+    posAlignHome = false;
     lastPosMs = millis();
     mode = MODE_POS;
     portEXIT_CRITICAL(&stateMux);
   } else if (!strcmp(cmd, "HOME")) {
     portENTER_CRITICAL(&stateMux);
     posTx = 0; posTy = 0;
+    posAlignHome = true;
     lastPosMs = millis();
     mode = MODE_POS;
     portEXIT_CRITICAL(&stateMux);
@@ -849,6 +864,9 @@ static void handleCmd(char *body) {
   } else if (!strcmp(cmd, "ZERO")) {
     portENTER_CRITICAL(&stateMux);
     odoX = 0; odoY = 0; odoTh = 0;
+    mode = MODE_VEL;
+    posTx = 0; posTy = 0; posAlignHome = false;
+    tgtY = 0; tgtW = 0;
     portEXIT_CRITICAL(&stateMux);
   } else if (!strcmp(cmd, "DUMP")) {          // <DUMP> -> <DUMP,STARTED|BUSY|MOVING|BLOCKED>, later <DUMP,DONE>
     const uint8_t r = binStartDump();
@@ -990,7 +1008,7 @@ void setup() {
   httpStart();
   udp.begin(UDP_PORT);
 
-  Serial.print(sta ? "Router mode, open http://" : "Own network 'TrashBot', open http://");
+  Serial.print(sta ? "Router mode, open http://" : "Own network 'Trashy', open http://");
   Serial.println(sta ? WiFi.localIP() : WiFi.softAPIP());
   {
     const esp_reset_reason_t rr = esp_reset_reason();

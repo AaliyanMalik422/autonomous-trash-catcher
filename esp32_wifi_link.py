@@ -35,7 +35,7 @@ def main():
             print(f"No ACK yet (attempt {attempt}/10)")
 
         if not connected:
-            print("ERROR: no <ACK,PING>. Check the laptop's TrashBot Wi-Fi connection and ESP32 power.")
+            print("ERROR: no <ACK,PING>. Check the laptop's Trashy Wi-Fi connection and ESP32 power.")
             return 1
 
         print("SUCCESS: ESP32 acknowledged PING. No movement command has been sent.")

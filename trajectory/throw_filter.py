@@ -87,7 +87,14 @@ class ThrowFilter:
             if self._curvature_bad(buf):
                 self._confirmed = False
                 return self._reject("reconsidered: not free fall")
+            self.last_reason = "throw"
             return True, buf
+
+        # Keep only a fresh sliding window while unconfirmed so pre-throw arm/holding frames
+        # do not poison the free-fall fit once the ball actually leaves the hand.
+        unconf_window_s = max(c.min_duration_s + 0.08, 0.25)
+        while len(buf) > max(c.min_points, 10) and (buf[-1]["timestamp"] - buf[1]["timestamp"]) >= unconf_window_s:
+            del buf[0]
         if len(buf) < c.min_points:
             return self._reject(f"collecting ({len(buf)}/{c.min_points})")
         return self._validate(buf)
@@ -158,7 +165,7 @@ class ThrowFilter:
         dt_span = float(t[-1] - t[0])
         xk, yk, zk = x_all[keep], y_all[keep], z_all[keep]
         net_disp = float(np.sqrt((xk[-1] - xk[0]) ** 2 + (yk[-1] - yk[0]) ** 2 + (zk[-1] - zk[0]) ** 2))
-        if net_disp < max(0.20, 0.5 * c.min_speed * dt_span):
+        if net_disp < max(0.14, 0.5 * c.min_speed * dt_span):
             return self._reject("stationary jitter")
         if dt_span >= c.curvature_min_duration_s and len(t) >= 4:
             acc = 2.0 * np.polyfit(t, zk, 2)[0]

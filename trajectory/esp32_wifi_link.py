@@ -6,7 +6,7 @@ Same text commands as the serial firmware:
 x = right [m], y = forward [m] (relative to the last ZERO), w = rad/s (+ = counter-clockwise).
 The car replies <ACK,CMD> and sends <ODO,x,y,vx,vy> every 50 ms.
 
-Connect the computer to the car's WiFi network ("TrashBot", password 12345678) first.
+Connect the computer to the car's WiFi network ("Trashy", password 12345678) first.
 The cameras use USB, so the computer does not need any other network.
 
 Run this file directly for a short test (THE CAR WILL MOVE 30 cm, wheels free or clear floor):
@@ -167,7 +167,7 @@ if __name__ == "__main__":
     link.ping()
     time.sleep(0.5)
     if link.last_ack is None:
-        print("No reply from the car. Is the computer on the TrashBot WiFi? Is the car powered?")
+        print("No reply from the car. Is the computer on the Trashy WiFi? Is the car powered?")
     else:
         print("Car answered:", link.last_ack[0])
         link.zero()

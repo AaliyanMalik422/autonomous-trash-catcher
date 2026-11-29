@@ -10,7 +10,7 @@ echo "=========================================================="
 if [ ! -e /dev/video10 ] || [ ! -e /dev/video11 ]; then
     echo "[1/3] Loading v4l2loopback kernel module for /dev/video10 and /dev/video11..."
     sudo modprobe -r v4l2loopback 2>/dev/null || true
-    sudo modprobe v4l2loopback devices=2 video_nr=10,11 card_label="StereoLeft","StereoRight" exclusive_caps=1
+    sudo modprobe v4l2loopback devices=2 video_nr=10,11 card_label="StereoLeft","StereoRight" exclusive_caps=1,1
 else
     echo "[1/3] /dev/video10 and /dev/video11 already exist."
 fi
@@ -51,13 +51,13 @@ STDBUF=""
 command -v stdbuf >/dev/null 2>&1 && STDBUF="stdbuf -oL -eL"
 
 # Left Phone (fec6wctc4ta6m7mv) -> /dev/video10 (explicit port 27183 avoids parallel bind race)
-$STDBUF "$SCR" -s fec6wctc4ta6m7mv --port=27183 --video-source=camera --camera-id=0 --camera-size=640x480 --camera-fps=30 $ROT_L_ARG --v4l2-sink=/dev/video10 --no-window --no-audio >"$LOG_L" 2>&1 &
+$STDBUF "$SCR" -s fec6wctc4ta6m7mv --port=27183 --video-source=camera --camera-id=0 --camera-size=640x480 --camera-fps=30 --video-bit-rate=2M $ROT_L_ARG --v4l2-sink=/dev/video10 --no-window --no-audio >"$LOG_L" 2>&1 &
 PID_L=$!
 
 sleep 1
 
 # Right Phone (dqeu89yh7xso8dq4) -> /dev/video11 (explicit port 27184)
-$STDBUF "$SCR" -s dqeu89yh7xso8dq4 --port=27184 --video-source=camera --camera-id=0 --camera-size=640x480 --camera-fps=30 $ROT_R_ARG --v4l2-sink=/dev/video11 --no-window --no-audio >"$LOG_R" 2>&1 &
+$STDBUF "$SCR" -s dqeu89yh7xso8dq4 --port=27184 --video-source=camera --camera-id=0 --camera-size=640x480 --camera-fps=30 --video-bit-rate=2M $ROT_R_ARG --v4l2-sink=/dev/video11 --no-window --no-audio >"$LOG_R" 2>&1 &
 PID_R=$!
 
 # Wait until both v4l2 sinks start (up to 12 s) or a process exits early

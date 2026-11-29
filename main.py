@@ -43,7 +43,9 @@ class Recorder:
         self.n = len(existing)
 
     def feed(self, pkt, state):
-        if state == IDLE and self.cur is None:
+        if state == IDLE:
+            if self.cur is not None:
+                self.cur = None
             self.ring.append(pkt)
             self.ring = self.ring[-self.preroll:]
             return
@@ -143,7 +145,7 @@ def mode_sim(a):
             time.sleep(0.02)
         if link.last_ack is None or link.last_ack[0] != "PING":
             link.close()
-            raise SystemExit("No <ACK,PING> from the skid-steer ESP32. Connect to TrashBot Wi-Fi first.")
+            raise SystemExit("No <ACK,PING> from the skid-steer ESP32. Connect to Trashy Wi-Fi first.")
         link.zero()
         time.sleep(0.2)
     t = 0.0
@@ -236,7 +238,7 @@ def mode_live(a):
             keepalive_until = now + 5.0
         elif cmd.kind == "home":
             keepalive_cmd = cmd
-            keepalive_until = now + 5.0
+            keepalive_until = now + 6.0
         elif cmd.kind == "stop":
             keepalive_cmd = None
             keepalive_until = 0.0
@@ -246,7 +248,8 @@ def mode_live(a):
         if keepalive_cmd is None or now > keepalive_until:
             keepalive_cmd = None
             return
-        if now - last_keepalive_t >= 1.0:
+        interval = 0.5 if keepalive_cmd.kind == "home" else 1.0
+        if now - last_keepalive_t >= interval:
             dispatch(keepalive_cmd, link, verbose=False)
             last_keepalive_t = now
 
@@ -257,9 +260,27 @@ def mode_live(a):
             while link.last_ack is None and time.monotonic() < deadline:
                 time.sleep(0.02)
             if link.last_ack is None or link.last_ack[0] != "PING":
-                raise SystemExit("No <ACK,PING> from the skid-steer ESP32. Check the TrashBot Wi-Fi connection; no motion command was sent.")
+                raise SystemExit("No <ACK,PING> from the skid-steer ESP32. Check the Trashy Wi-Fi connection; no motion command was sent.")
             print("[init] ESP32 Wi-Fi link verified")
-        link.zero()
+            t_zero = time.monotonic()
+            link.zero()
+            zero_ok = False
+            for attempt in range(2):
+                deadline = time.monotonic() + 0.25
+                while time.monotonic() < deadline:
+                    if link.last_ack is not None and link.last_ack[0] == "ZERO" and link.last_ack[1] >= t_zero:
+                        zero_ok = True
+                        break
+                    time.sleep(0.02)
+                if zero_ok:
+                    break
+                if attempt == 0:
+                    t_zero = time.monotonic()
+                    link.zero()
+            if not zero_ok:
+                print("[warn] no <ACK,ZERO> received from ESP32")
+        else:
+            link.zero()
         print("Learning background... keep the zone empty for ~2 s. Press q (with --show) or Ctrl+C to quit.")
         while True:
             r = cams.read(seq, timeout=0.5)

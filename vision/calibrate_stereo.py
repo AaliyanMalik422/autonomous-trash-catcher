@@ -82,8 +82,13 @@ def solve(a):
             pr.append(cv2.cornerSubPix(R, cr, (11, 11), (-1, -1), crit))
     if len(obj) < 10:
         raise SystemExit(f"Only {len(obj)} usable pairs; need >= 10 (20-30 recommended)")
-    _, K1, D1, _, _ = cv2.calibrateCamera(obj, pl, size, None, None)[:5]
-    _, K2, D2, _, _ = cv2.calibrateCamera(obj, pr, size, None, None)[:5]
+    K_init = np.array([[550.0, 0.0, size[0] * 0.5],
+                       [0.0, 550.0, size[1] * 0.5],
+                       [0.0, 0.0, 1.0]])
+    cam_flags = (cv2.CALIB_USE_INTRINSIC_GUESS | cv2.CALIB_FIX_PRINCIPAL_POINT
+                 | cv2.CALIB_FIX_ASPECT_RATIO | cv2.CALIB_ZERO_TANGENT_DIST | cv2.CALIB_FIX_K3)
+    _, K1, D1, _, _ = cv2.calibrateCamera(obj, pl, size, K_init.copy(), None, flags=cam_flags)[:5]
+    _, K2, D2, _, _ = cv2.calibrateCamera(obj, pr, size, K_init.copy(), None, flags=cam_flags)[:5]
     rms, K1, D1, K2, D2, R, T, _, _ = cv2.stereoCalibrate(
         obj, pl, pr, K1, D1, K2, D2, size, flags=cv2.CALIB_FIX_INTRINSIC, criteria=crit)
     drop_limit = max(0, min(getattr(a, "prune", 0), len(obj) - 10))
@@ -103,18 +108,16 @@ def solve(a):
             if best_pos is None:
                 break
             keep.pop(best_pos)
-            obj = [obj[i] for i in range(len(obj)) if i in keep] if False else [obj[i] for i in keep]
+            obj = [obj[i] for i in keep]
             pl = [pl[i] for i in keep]
             pr = [pr[i] for i in keep]
             keep = list(range(len(obj)))
-            _, K1, D1, _, _ = cv2.calibrateCamera(obj, pl, size, None, None)[:5]
-            _, K2, D2, _, _ = cv2.calibrateCamera(obj, pr, size, None, None)[:5]
+            _, K1, D1, _, _ = cv2.calibrateCamera(obj, pl, size, K_init.copy(), None, flags=cam_flags)[:5]
+            _, K2, D2, _, _ = cv2.calibrateCamera(obj, pr, size, K_init.copy(), None, flags=cam_flags)[:5]
             rms, K1, D1, K2, D2, R, T, _, _ = cv2.stereoCalibrate(
                 obj, pl, pr, K1, D1, K2, D2, size, flags=cv2.CALIB_FIX_INTRINSIC, criteria=crit)
-    # Joint refinement improves epipolar alignment when the two phones have slightly different lenses.
-    rms, K1, D1, K2, D2, R, T, _, _ = cv2.stereoCalibrate(
-        obj, pl, pr, K1, D1, K2, D2, size, flags=cv2.CALIB_USE_INTRINSIC_GUESS, criteria=crit)
-    R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(K1, D1, K2, D2, size, R, T, alpha=0)
+    R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(
+        K1, D1, K2, D2, size, R, T, alpha=getattr(a, "alpha", 0.5))
     m1 = cv2.initUndistortRectifyMap(K1, D1, R1, P1, size, cv2.CV_16SC2)
     m2 = cv2.initUndistortRectifyMap(K2, D2, R2, P2, size, cv2.CV_16SC2)
     cal = StereoCalibration(size, P1, P2, m1, m2)
@@ -144,5 +147,7 @@ if __name__ == "__main__":
     s.add_argument("--prune", type=int, default=0,
                    help="drop up to N worst outlier pairs while stereo RMS > target_rms")
     s.add_argument("--target-rms", type=float, default=0.6)
+    s.add_argument("--alpha", type=float, default=0.5,
+                   help="stereoRectify free-scaling parameter (0=cropped zoom, 0.5..1.0=wider FOV)")
     args = ap.parse_args()
     capture(args) if args.cmd == "capture" else solve(args)

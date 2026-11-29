@@ -91,11 +91,12 @@ class RigGeometry:
 @dataclass
 class DetectorConfig:
     history: int = 300
-    var_threshold: float = 24.0
+    var_threshold: float = 32.0
     learning_rate: float = 0.015   # fast enough to clear settled background shifts, slow enough to keep throws
     min_area: float = 65.0         # px; rejects 45-65 px sensor/lighting flicker specks
-    max_area: float = 5000.0       # px; aligned with trajectory FilterConfig (rejects person/torso contours)
-    max_row_diff_px: float = 8.0   # epipolar tolerance after rectification
+    max_area: float = 20000.0      # px; allows fast motion-blurred ball streaks while person masker filters people
+    max_row_diff_px: float = 40.0  # epipolar tolerance (covers 30 Hz sub-frame blur/skew on fast streaks)
+    max_prealign_row_diff_px: float = 65.0  # pre-alignment row tolerance for sub-frame camera skew
     min_disparity_px: float = 2.0
     max_depth_m: float = 8.0
     max_area_ratio: float = 5.0    # max L/R blob area ratio for stereo pairing
@@ -104,8 +105,9 @@ class DetectorConfig:
     dilate_iter: int = 2
     warmup_frames: int = 15        # background model learns first
     person_exclusion_px: int = 20  # ignore untracked blobs this close to a large (person-sized) blob
-    use_frame_diff: bool = True    # OR frame-to-frame difference to catch fast faint streaks
-    frame_diff_thresh: int = 30
+    use_frame_diff: bool = True    # require recent frame-to-frame motion to block exposure-drift wall locks
+    frame_diff_thresh: int = 28
+    person_fast_bypass_px: float = 999.0  # disabled (>100): avoids latching onto swinging limbs/shirt folds inside person boxes
     max_candidates: int = 8
 
 
@@ -119,6 +121,9 @@ class BlobDetector:
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
         self.close_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ck, ck))
         self._prev_gray = None
+        self._gray_hist = []
+        self._prev_raw_xy = []
+        self._in_person_streak = 0
         self.frames = 0
 
     def detect_candidates(self, frame_bgr, last_xy=None, max_candidates=None, ignore_boxes=None):
@@ -130,14 +135,26 @@ class BlobDetector:
         lr = -1 if self.frames < c.warmup_frames else c.learning_rate
         mask = self.bg.apply(gray, learningRate=lr)
         self.frames += 1
+        self._gray_hist.append(gray)
+        if len(self._gray_hist) > 5:
+            self._gray_hist.pop(0)
         if self.frames <= c.warmup_frames:
             self._prev_gray = gray
             return []
 
+        motion_gate = None
         if c.use_frame_diff and self._prev_gray is not None:
             diff = cv2.absdiff(gray, self._prev_gray)
             _, diff_mask = cv2.threshold(diff, c.frame_diff_thresh, 255, cv2.THRESH_BINARY)
+            # Short 4-frame motion gate kills slow auto-exposure drift on static walls/furniture
+            # without altering the current-frame blob centroid.
+            gate = diff_mask.copy()
+            for pg in self._gray_hist[:-1]:
+                _, dm = cv2.threshold(cv2.absdiff(gray, pg), c.frame_diff_thresh, 255, cv2.THRESH_BINARY)
+                gate = cv2.bitwise_or(gate, dm)
             # Guard against global exposure/auto-gain jumps lighting up the entire frame.
+            if np.count_nonzero(gate) < 0.15 * gate.size:
+                motion_gate = gate
             if np.count_nonzero(diff_mask) < 0.15 * diff_mask.size:
                 mask = cv2.bitwise_or(mask, diff_mask)
         self._prev_gray = gray
@@ -159,21 +176,36 @@ class BlobDetector:
                 person_zone = cv2.dilate(person_zone, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (e, e)))
 
         candidates = []
+        raw_xy = []
+        self._in_person_streak = 0
         for cnt in cnts:
             area = cv2.contourArea(cnt)
             if not (c.min_area <= area <= c.max_area):
                 continue
+            if motion_gate is not None:
+                x, y, bw, bh = cv2.boundingRect(cnt)
+                if not np.any(motion_gate[y:y + bh, x:x + bw]):
+                    continue
             per = cv2.arcLength(cnt, True)
             circ = 4 * np.pi * area / (per * per + 1e-6)
             m = cv2.moments(cnt)
             if m["m00"] == 0:
                 continue
             cx, cy = m["m10"] / m["m00"], m["m01"] / m["m00"]
+            raw_xy.append((cx, cy))
             if ignore_boxes:
-                in_person = any(x1 - 4 <= cx <= x2 + 4 and y1 - 4 <= cy <= y2 + 4
+                in_person = any(x1 - 32 <= cx <= x2 + 32 and y1 - 12 <= cy <= y2 + 12
                                 for x1, y1, x2, y2 in ignore_boxes)
-                if in_person and (last_xy is None or np.hypot(cx - last_xy[0], cy - last_xy[1]) > 70.0):
-                    continue
+                if in_person:
+                    # A thrown ball moves >= person_fast_bypass_px/frame across the torso;
+                    # slow limb/torso motion stays suppressed.
+                    prev_step = min(
+                        (np.hypot(cx - px, cy - py) for px, py in self._prev_raw_xy),
+                        default=0.0,
+                    )
+                    fast_ball = c.person_fast_bypass_px <= prev_step <= 100.0 and area <= 6000.0 and circ >= 0.25
+                    if not fast_ball:
+                        continue
             if person_zone is not None and person_zone[int(cy), int(cx)]:
                 # Keep an already-tracked object even if its path crosses near a person.
                 if last_xy is None or np.hypot(cx - last_xy[0], cy - last_xy[1]) > 80.0:
@@ -182,9 +214,10 @@ class BlobDetector:
                 prox = 1.0 / (1.0 + np.hypot(cx - last_xy[0], cy - last_xy[1]) / 60.0)
                 score = 1.5 * prox + 0.25 * circ
             else:
-                # Avoid letting tiny round noise dots outrank a larger moving object.
-                score = 0.25 * circ + 0.25 * min(area / 400.0, 1.0)
+                # Favor larger foreground blobs over faint floor shadows/noise specks.
+                score = 0.25 * circ + 0.35 * min(area / 2500.0, 1.0)
             candidates.append((float(cx), float(cy), float(area), float(score)))
+        self._prev_raw_xy = raw_xy
         candidates.sort(key=lambda item: item[3], reverse=True)
         return candidates[:limit]
 
@@ -322,9 +355,9 @@ class StereoTracker:
         _, left, right = min(candidates, key=lambda item: item[0])
         return left, right
 
-    def triangulate(self, ul, vl, ur, vr) -> Optional[Tuple[float, float, float]]:
+    def triangulate(self, ul, vl, ur, vr, check_row: bool = True) -> Optional[Tuple[float, float, float]]:
         c = self.cfg
-        if abs(vl - vr) > c.max_row_diff_px:
+        if check_row and abs(vl - vr) > c.max_row_diff_px:
             return None
         d = ul - ur
         if d < c.min_disparity_px:
@@ -354,25 +387,31 @@ class StereoTracker:
         k = (t_ref - t_cam) / dt
         return u + (u - prev[1]) * k, v + (v - prev[2]) * k
 
-    def _select_blob_pair(self, cand_l, cand_r):
+    def _select_blob_pair(self, cand_l, cand_r, async_skew: bool = False):
         """Jointly match left and right blob candidates by epipolar row, disparity, area, and continuity."""
         c = self.cfg
+        row_limit = c.max_prealign_row_diff_px if async_skew else c.max_row_diff_px
         best = None
         for dl in cand_l:
             ul, vl, al, sl = dl
             for dr in cand_r:
                 ur, vr, ar, sr = dr
                 row_err = abs(vl - vr)
-                if row_err > c.max_row_diff_px:
+                if row_err > row_limit:
                     continue
                 if ul - ur < c.min_disparity_px:
                     continue
                 ratio = max(al, ar) / max(1.0, min(al, ar))
                 if ratio > c.max_area_ratio:
                     continue
-                if self.triangulate(ul, vl, ur, vr) is None:
+                p = self.triangulate(ul, vl, ur, vr, check_row=False)
+                if p is None:
                     continue
-                cost = (row_err / max(c.max_row_diff_px, 1e-6)) + 0.20 * abs(np.log(ratio)) - 0.15 * (sl + sr)
+                wz = self.rig.cam_to_world(*p)[2]
+                cost = ((row_err / max(row_limit, 1e-6)) + 0.20 * abs(np.log(ratio))
+                        - 0.15 * (sl + sr) - 0.25 * min((al + ar) / 5000.0, 1.0))
+                if wz < 0.22:
+                    cost += 1.5
                 if self._last_l is not None:
                     cost += 0.35 * np.hypot(ul - self._last_l[0], vl - self._last_l[1]) / 80.0
                 if self._last_r is not None:
@@ -423,7 +462,9 @@ class StereoTracker:
             cand_l = self.det_l.detect_candidates(left, self._last_l, ignore_boxes=boxes_l)
             cand_r = self.det_r.detect_candidates(right, self._last_r, ignore_boxes=boxes_r)
             n_l, n_r = len(cand_l), len(cand_r)
-            pair = self._select_blob_pair(cand_l, cand_r) if cand_l and cand_r else None
+            pair = self._select_blob_pair(
+                cand_l, cand_r, async_skew=abs(t_left - t_right) > 1e-4
+            ) if cand_l and cand_r else None
             if pair is None:
                 dl = (cand_l[0][:3] if cand_l else None)
                 dr = (cand_r[0][:3] if cand_r else None)

@@ -1,6 +1,8 @@
 """Synthetic stereo-camera data for testing without hardware."""
 import numpy as np
 
+from .config import PredictorConfig
+
 
 class MockStereoCamera:
     def __init__(self, fps=60, noise_std_meters=0.025, seed=42,
@@ -16,7 +18,9 @@ class MockStereoCamera:
 
     # ------------------------------------------------------------------ throws
     def generate_throw(self, start_pos=(0.6, 2.6, 1.3), velocity=(-0.4, -1.8, 2.2),
-                       basket_height=0.35):
+                       basket_height=None):
+        if basket_height is None:
+            basket_height = PredictorConfig().target_z
         x0, y0, z0 = start_pos
         vx, vy, vz = velocity
 
@@ -59,8 +63,10 @@ class MockStereoCamera:
             })
         return packets, true_landing
 
-    def random_throw(self, home=(0.0, 1.3), reach=0.6, basket_height=0.35):
+    def random_throw(self, home=(0.0, 1.3), reach=0.6, basket_height=None):
         """Throw that lands uniformly inside +/-reach of `home` (camera frame)."""
+        if basket_height is None:
+            basket_height = PredictorConfig().target_z
         r = self.rng
         hx, hy = home
         lx = hx + r.uniform(-reach, reach)
