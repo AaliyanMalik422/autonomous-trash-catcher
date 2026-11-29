@@ -65,8 +65,9 @@ Two completely separate physical links keep latency predictable:
   - `<HOME>` returns to `(0, 0)` with tighter lateral tolerance (`0.025 m`) and rotates back to `odoTh = 0` (`+Y` forward) ready for the next throw.
   - Web dashboard at `http://192.168.4.1` (manual drive pad + live wheel telemetry) and `/bin` (tilt/gate servo controls).
 
-### Module 3 — Bin Dumping Subsystems (Firmware Support)
-- Bin tilt and rear gate servo control (`USE_BIN_SERVOS = 1`) and `/bin` HTTP + `<DUMP>` UDP endpoints are built into the firmware; ultrasonic fill/rear sensors (`USE_BIN_SENSORS = 0`) are not fitted on this build.
+### Module 3 — Bin Dumping (Tilt & Gate Servos)
+- **Hardware & Firmware:** Bin tilt (`PIN_TILT = 18`) and rear gate (`PIN_GATE_L = 19`, `PIN_GATE_R = 23`) servos (`USE_BIN_SERVOS = 1`) are mounted on the chassis and powered independently via a 5 V buck converter.
+- **Control:** Triggered on demand over Wi-Fi via the `/bin` web page or UDP commands (`<DUMP>`, `<TILT,deg>`, `<GATE,0|1>`). Automated fill-sensing via ultrasonic sensors (`USE_BIN_SENSORS = 0`, `AUTO_DUMP_DEFAULT = false`) is omitted on this build.
 
 ---
 
@@ -167,4 +168,4 @@ python3 main.py --replay logs/throw_0037.json
 
 - **Module 1 (Stereo Vision & Trajectory Prediction):** Complete and validated end to end (`46` passing tests, real-time `30 FPS` dual phone capture, padded person masking, sub-5 cm landing predictions on live throws).
 - **Module 2 (Skid-Steer Locomotion & Interception):** Complete and validated on hardware (`Trashy` Wi-Fi UDP protocol, closed-loop PI encoder velocity control, curve-and-drive `<POS>` interception, `<HOME>` return + heading realignment).
-- **Module 3 (Bin Tilt/Gate & Ultrasonics):** Servo firmware (`USE_BIN_SERVOS = 1`) and `/bin` UI included; ultrasonic sensors (`USE_BIN_SENSORS = 0`) omitted in hardware.
+- **Module 3 (Bin Dumping & Sensors):** Basic dumping implemented and verified at a functional level in hardware and code (tilt/gate servos mounted on dedicated 5 V power, `<DUMP>` UDP + `/bin` web UI); ultrasonic fill/rear sensors (`USE_BIN_SENSORS = 0`) omitted in hardware.
