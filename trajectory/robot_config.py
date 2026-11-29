@@ -4,7 +4,6 @@ Edit config/robot.json once; `python main.py --live` then needs no other flags.
 Command-line flags still override anything in the file.
 """
 import json
-import math
 import os
 from dataclasses import asdict, dataclass, fields
 from typing import Optional
@@ -18,8 +17,6 @@ class RobotSettings:
     left: str = "0"
     right: str = "1"
     swap: bool = False                 # set true if "left" is actually the right-hand camera
-    left_rotate_180: bool = False      # rotate left-camera frames 180 degrees before processing
-    right_rotate_180: bool = False     # rotate right-camera frames 180 degrees before processing
     fps: int = 30
     width: int = 640                   # 640x480 is the sweet spot: ~8 ms/frame-pair on a laptop CPU
     height: int = 480
@@ -34,25 +31,6 @@ class RobotSettings:
     calib: str = "stereo_calib.npz"
     rig: str = "rig.json"
     correction: Optional[str] = "calibration.json"
-
-    def __post_init__(self):
-        if not str(self.left).strip() or not str(self.right).strip():
-            raise ValueError("Both camera sources must be non-empty")
-        if str(self.left).strip() == str(self.right).strip():
-            raise ValueError("Left and right camera sources must be different")
-        if not isinstance(self.left_rotate_180, bool) or not isinstance(self.right_rotate_180, bool):
-            raise ValueError("Camera rotation settings must be true or false")
-        if self.fps <= 0 or self.width <= 0 or self.height <= 0:
-            raise ValueError("Camera FPS, width, and height must be positive")
-        if not 1 <= int(self.wifi_port) <= 65535:
-            raise ValueError("wifi_port must be between 1 and 65535")
-        numeric = (self.right_offset_ms, self.latency_s, self.home_x, self.home_y)
-        if not all(math.isfinite(float(v)) for v in numeric):
-            raise ValueError("Camera timing and robot home coordinates must be finite")
-        if self.latency_s < 0:
-            raise ValueError("latency_s cannot be negative")
-        if not str(self.wifi_ip).strip():
-            raise ValueError("wifi_ip must be non-empty")
 
     def has_placeholder_sources(self) -> bool:
         return "PHONE" in str(self.left) or "PHONE" in str(self.right)

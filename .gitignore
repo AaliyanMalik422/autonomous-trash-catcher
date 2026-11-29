@@ -1,8 +1,12 @@
 __pycache__/
 *.pyc
-logs/*.csv
-logs/*.json
+logs/*
+!logs/.gitkeep
 .vscode/
 calib_images/
+calib_images_live/
 *.npz
+*.pt
+*.ts
+*.mp4
 .pytest_cache/

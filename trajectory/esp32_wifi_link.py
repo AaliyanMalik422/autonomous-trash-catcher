@@ -12,7 +12,6 @@ The cameras use USB, so the computer does not need any other network.
 Run this file directly for a short test (THE CAR WILL MOVE 30 cm, wheels free or clear floor):
     python esp32_wifi_link.py
 """
-import math
 import socket
 import threading
 import time
@@ -32,6 +31,8 @@ class ESP32WifiLink:
         self._running = True
         self.odo: Optional[Tuple[float, float, float, float, float]] = None  # (x, y, vx, vy, rx_time)
         self.last_ack: Optional[Tuple[str, float]] = None                   # (name, rx_time)
+        self.last_dump: Optional[Tuple[str, float]] = None                  # (status, rx_time)
+        self.last_fill: Optional[Tuple[float, float, float]] = None         # (fill_cm, rear_cm, rx_time)
 
         if not dry_run:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -77,9 +78,6 @@ class ESP32WifiLink:
         return self._send("<STOP>\n", force=True)
 
     def pos(self, x: float, y: float) -> bool:
-        x, y = float(x), float(y)
-        if not math.isfinite(x) or not math.isfinite(y):
-            raise ValueError("POS coordinates must be finite numbers")
         return self._send(f"<POS,{x:.3f},{y:.3f}>\n")
 
     def send_target(self, x: float, y: float) -> bool:
@@ -87,10 +85,16 @@ class ESP32WifiLink:
         return self.pos(x, y)
 
     def vel(self, vx: float, vy: float, w: float) -> bool:
-        vx, vy, w = float(vx), float(vy), float(w)
-        if not all(math.isfinite(v) for v in (vx, vy, w)):
-            raise ValueError("VEL components must be finite numbers")
         return self._send(f"<VEL,{vx:.3f},{vy:.3f},{w:.3f}>\n")
+
+    def dump(self) -> bool:
+        return self._send("<DUMP>\n", force=True)
+
+    def fill(self) -> bool:
+        return self._send("<FILL>\n", force=True)
+
+    def auto_dump(self, enabled: bool) -> bool:
+        return self._send(f"<AUTO,{1 if enabled else 0}>\n", force=True)
 
     # ------------------------------------------------------------- receive
     def _rx_loop(self):
@@ -118,6 +122,14 @@ class ESP32WifiLink:
                     self.odo = (x, y, vx, vy, now)
                 elif parts[0] == "ACK" and len(parts) >= 2:
                     self.last_ack = (parts[1], now)
+                elif parts[0] == "DUMP" and len(parts) >= 2:
+                    self.last_dump = (parts[1], now)
+                elif parts[0] == "FILL" and len(parts) >= 3:
+                    try:
+                        fill_cm, rear_cm = float(parts[1]), float(parts[2])
+                    except ValueError:
+                        continue
+                    self.last_fill = (fill_cm, rear_cm, now)
 
     def odo_age_s(self) -> Optional[float]:
         return None if self.odo is None else time.monotonic() - self.odo[4]

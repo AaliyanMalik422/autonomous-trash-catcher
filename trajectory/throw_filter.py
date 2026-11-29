@@ -49,32 +49,20 @@ class ThrowFilter:
     def process_frame(self, pkt: dict) -> Tuple[bool, list]:
         """Returns (is_valid_throw, buffer_of_accepted_points)."""
         c = self.cfg
-        if not pkt.get("detected", False):
-            t = pkt.get("timestamp", 0.0)
-            if isinstance(t, (int, float, np.number)) and np.isfinite(t):
-                self._check_gap(float(t))
-            return self._reject("not detected")
-
-        try:
-            t = float(pkt["timestamp"])
-            x, y, z = float(pkt["X"]), float(pkt["Y"]), float(pkt["Z"])
-            area = float(pkt.get("blob_area", 0.0))
-            confidence = float(pkt.get("detection_confidence", 1.0))
-        except (KeyError, TypeError, ValueError, OverflowError):
-            return self._reject("invalid measurement fields")
-        if not np.all(np.isfinite([t, x, y, z, area, confidence])):
-            return self._reject("non-finite measurement")
-        pkt = dict(pkt, timestamp=t, X=x, Y=y, Z=z, blob_area=area,
-                   detection_confidence=confidence)
+        t = pkt.get("timestamp", 0.0)
         self._check_gap(t)
 
-        if confidence < 0.18:
+        if not pkt.get("detected", False):
+            return self._reject("not detected")
+
+        area = pkt.get("blob_area", 0.0)
+        if pkt.get("detection_confidence", 1.0) < 0.18:
             return self._reject("low detector confidence")
         if not (c.min_area <= area <= c.max_area):
             return self._reject("blob size")
-        if z < c.min_height_z:
+        if pkt["Z"] < c.min_height_z:
             return self._reject("too low")
-        if not self._in_zone({"X": x, "Y": y}):
+        if not self._in_zone(pkt):
             return self._reject("outside zone")
 
         buf = self.trajectory_buffer
@@ -83,8 +71,8 @@ class ThrowFilter:
             dt = t - last["timestamp"]
             if dt <= 0:
                 return self._reject("non-monotonic time")
-            d = np.sqrt((x - last["X"]) ** 2 + (y - last["Y"]) ** 2
-                        + (z - last["Z"]) ** 2)
+            d = np.sqrt((pkt["X"] - last["X"]) ** 2 + (pkt["Y"] - last["Y"]) ** 2
+                        + (pkt["Z"] - last["Z"]) ** 2)
             if d > c.max_jump_m + c.max_speed * dt:
                 return self._reject("jump outlier")
 
@@ -164,11 +152,16 @@ class ThrowFilter:
             return self._reject("not approaching")
 
         # Free-fall curvature check once there is enough baseline: an unconstrained
-        # quadratic fit of Z must show acceleration close to -g (hand waves, bouncing
-        # or oscillating things do not).
+        # quadratic fit of Z must show downward acceleration close to -g (hand waves,
+        # stationary flickering blobs, or walkers with acc~0 fail this).
         t = t_all[keep]
-        if (t[-1] - t[0]) >= c.curvature_min_duration_s and len(t) >= 6:
-            acc = 2.0 * np.polyfit(t, z_all[keep], 2)[0]
+        dt_span = float(t[-1] - t[0])
+        xk, yk, zk = x_all[keep], y_all[keep], z_all[keep]
+        net_disp = float(np.sqrt((xk[-1] - xk[0]) ** 2 + (yk[-1] - yk[0]) ** 2 + (zk[-1] - zk[0]) ** 2))
+        if net_disp < max(0.20, 0.5 * c.min_speed * dt_span):
+            return self._reject("stationary jitter")
+        if dt_span >= c.curvature_min_duration_s and len(t) >= 4:
+            acc = 2.0 * np.polyfit(t, zk, 2)[0]
             if abs(acc + g) > c.curvature_tol:
                 return self._reject(f"vertical accel {acc:.1f} != -g")
 

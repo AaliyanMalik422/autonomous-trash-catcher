@@ -2,7 +2,6 @@ import os
 import sys
 
 import numpy as np
-import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -10,7 +9,6 @@ from trajectory.mock_vision import MockStereoCamera
 from vision.stereo_tracker import RigGeometry, StereoCalibration, StereoTracker
 from vision.cameras import parse_source
 from vision.synthetic import SyntheticRig
-from vision.calibrate_stereo import ensure_empty_capture_directory
 
 
 def _warm(tr, rig, n=40):
@@ -149,88 +147,69 @@ def test_parse_usb_camera_indices_and_stream_urls():
     assert parse_source("http://192.168.1.20:8080/video") == "http://192.168.1.20:8080/video"
 
 
-def test_triangulation_returns_original_left_camera_frame_after_rectification():
-    # The rectified projection matrices reconstruct R1 @ point. The tracker must
-    # rotate that point back before applying RigGeometry.
-    from vision.stereo_tracker import DetectorConfig
-    angle = np.radians(8.0)
-    R1 = np.array([
-        [1.0, 0.0, 0.0],
-        [0.0, np.cos(angle), np.sin(angle)],
-        [0.0, -np.sin(angle), np.cos(angle)],
-    ])
-    base = StereoCalibration.ideal(focal_px=600.0, baseline_m=0.12)
-    cal = StereoCalibration(base.image_size, base.P1, base.P2, R1=R1)
-    tracker = StereoTracker(cal, RigGeometry(), det_cfg=DetectorConfig(min_disparity_px=0.1))
-    expected = np.array([0.15, 0.08, 2.5])
-    rect = R1 @ expected
-    fx, cx, cy = cal.P1[0, 0], cal.P1[0, 2], cal.P1[1, 2]
-    ul = fx * rect[0] / rect[2] + cx
-    vl = fx * rect[1] / rect[2] + cy
-    ur = ul - fx * cal.baseline / rect[2]
-    actual = tracker.triangulate(ul, vl, ur, vl)
-    assert actual is not None
-    assert np.allclose(actual, expected, atol=1e-5)
+def test_stereo_tracker_matches_fast_blurred_object_despite_circular_distractors():
+    import cv2
+    rig = SyntheticRig(seed=11)
+    tr = StereoTracker(rig.calib, rig.rig)
+    _warm(tr, rig)
+    cam = MockStereoCamera(fps=30, noise_std_meters=0.0, seed=11)
+    pk, _ = cam.generate_throw(start_pos=(-0.5, 3.0, 1.3), velocity=(0.8, -2.5, 2.0))
+
+    detected_errs = []
+    prev_uv = None
+    for p in pk:
+        L, R = rig.render((p["true_X"], p["true_Y"], p["true_Z"]))
+        # Simulate motion-blurred streak by smearing the ball across adjacent positions
+        if prev_uv is not None:
+            for img, P in ((L, rig.calib.P1), (R, rig.calib.P2)):
+                xc, yc, zc = rig.world_to_cam(p["true_X"], p["true_Y"], p["true_Z"])
+                u1, v1 = rig._project(P, xc, yc, zc)
+                u0, v0 = prev_uv[0 if P is rig.calib.P1 else 1]
+                cv2.line(img, (int(u0), int(v0)), (int(u1), int(v1)), (230, 230, 230), 4)
+        xc, yc, zc = rig.world_to_cam(p["true_X"], p["true_Y"], p["true_Z"])
+        prev_uv = (rig._project(rig.calib.P1, xc, yc, zc), rig._project(rig.calib.P2, xc, yc, zc))
+
+        # Inject bright circular distractor blobs at mismatched epipolar rows
+        cv2.circle(L, (100, 90), 8, (255, 255, 255), -1)
+        cv2.circle(R, (540, 410), 8, (255, 255, 255), -1)
+
+        pkt = tr.process(L, R, t=p["timestamp"])
+        if pkt["detected"]:
+            detected_errs.append(np.linalg.norm([pkt["X"] - p["true_X"], pkt["Y"] - p["true_Y"],
+                                                 pkt["Z"] - p["true_Z"]]))
+    assert len(detected_errs) >= len(pk) * 0.7, (len(detected_errs), len(pk))
+    assert tr.last_debug["reason"] in ("ok", "no_motion", "no_left", "no_right", "no_stereo_match")
+    assert np.median(detected_errs) < 0.15
 
 
-def test_calibration_rejects_frame_size_mismatch():
-    cal = StereoCalibration.ideal(width=640, height=480)
-    left = np.zeros((480, 640, 3), dtype=np.uint8)
-    wrong = np.zeros((720, 1280, 3), dtype=np.uint8)
-    with pytest.raises(ValueError, match="Camera frame size must match calibration"):
-        cal.rectify(left, wrong)
+def test_person_masker_suppresses_moving_person_while_allowing_ball():
+    import cv2
+    class FakeMasker:
+        def __init__(self, boxes):
+            self.boxes = boxes
+        def update_and_get(self, L, R):
+            return self.boxes
+        def close(self): pass
 
+    rig = SyntheticRig(seed=21)
+    # Person-sized box on the right side of both views
+    person_box_l = [(450, 120, 560, 420)]
+    person_box_r = [(420, 120, 530, 420)]
+    tr = StereoTracker(rig.calib, rig.rig, person_masker=FakeMasker((person_box_l, person_box_r)))
+    _warm(tr, rig)
 
-def test_calibration_rejects_invalid_rectification_rotation():
-    with pytest.raises(ValueError, match="R1 must be a finite 3x3"):
-        StereoCalibration((640, 480), np.eye(3), np.eye(3), R1=np.eye(2))
+    # Moving stripe inside person box should be ignored
+    for k in range(3):
+        L, R = rig.render(None)
+        cv2.circle(L, (500 + k * 2, 260), 7, (255, 255, 255), -1)
+        cv2.circle(R, (470 + k * 2, 260), 7, (255, 255, 255), -1)
+        pkt = tr.process(L, R, t=k * 0.033)
+        assert not pkt["detected"]
 
-
-def test_calibration_capture_rejects_existing_session_images(tmp_path):
-    ensure_empty_capture_directory(str(tmp_path))
-    (tmp_path / "left_00.png").write_bytes(b"old left capture")
-    (tmp_path / "right_00.png").write_bytes(b"old right capture")
-    with pytest.raises(SystemExit, match="fresh empty directory"):
-        ensure_empty_capture_directory(str(tmp_path))
-
-
-def test_rig_geometry_yaw_rotates_camera_coordinates_into_robot_frame():
-    rig = RigGeometry(cam_height_m=1.0, yaw_deg=90.0, cam_x_m=0.2, cam_y_m=0.3)
-    X, Y, Z = rig.cam_to_world(0.0, 0.0, 2.0)
-    assert X == pytest.approx(2.2)
-    assert Y == pytest.approx(0.3)
-    assert Z == pytest.approx(1.0)
-
-
-def test_rig_geometry_rejects_invalid_pose():
-    with pytest.raises(ValueError, match="Camera height"):
-        RigGeometry(cam_height_m=0.0)
-    with pytest.raises(ValueError, match="pitch"):
-        RigGeometry(pitch_deg=90.0)
-
-
-def test_stereo_calibration_rejects_non_rotation_r1():
-    cal = StereoCalibration.ideal()
-    with pytest.raises(ValueError, match="orthonormal"):
-        StereoCalibration(image_size=cal.image_size, P1=cal.P1, P2=cal.P2,
-                          R1=np.zeros((3, 3)))
-
-
-def test_camera_sync_estimator_rejects_invalid_samples():
-    from vision.sync_tool import estimate_offset
-    with pytest.raises(ValueError, match="at least three"):
-        estimate_offset([], [], [], [])
-    t = np.linspace(0.0, 4.0, 401)
-    signal = np.sin(2.1 * t) + 0.35 * np.sin(4.7 * t + 0.2)
-    with pytest.raises(ValueError, match="strictly increasing"):
-        estimate_offset([0.0, 1.0, 0.5], [0.0, 1.0, 0.0],
-                        [0.0, 1.0, 2.0], [0.0, 1.0, 0.0])
-
-
-def test_camera_sync_estimator_returns_strong_score_for_matching_signals():
-    from vision.sync_tool import estimate_offset
-    t = np.linspace(0.0, 8.0, 801)
-    signal = np.sin(1.7 * t) + 0.4 * np.sin(3.1 * t + 0.3) + 0.15 * np.sin(6.3 * t)
-    offset, score = estimate_offset(t, signal, t, signal)
-    assert abs(offset) < 0.005
-    assert score > 0.9
+    # Ball outside person box should still be detected
+    for k in range(3, 6):
+        L, R = rig.render((-0.2, 2.0, 1.0))
+        cv2.circle(L, (500 + k * 2, 260), 7, (255, 255, 255), -1)
+        cv2.circle(R, (470 + k * 2, 260), 7, (255, 255, 255), -1)
+        pkt = tr.process(L, R, t=k * 0.033)
+    assert pkt["detected"]

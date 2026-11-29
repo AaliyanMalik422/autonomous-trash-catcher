@@ -23,22 +23,22 @@ class ZoneConfig:
 
 @dataclass
 class FilterConfig:
-    min_area: float = 100.0        # px, reject dust
-    max_area: float = 15000.0       # px, reject people
-    min_height_z: float = 0.30     # m, must be airborne
-    max_gap_s: float = 0.20        # no valid detection for this long -> drop track
-    max_jump_m: float = 0.60       # per-frame jump beyond this -> outlier point
-    min_points: int = 5            # points before a throw can be confirmed
+    min_area: float = 65.0         # px, reject dust/flicker (aligned with DetectorConfig.min_area)
+    max_area: float = 5000.0       # px, reject people/torsos
+    min_height_z: float = 0.25     # m, must be airborne
+    max_gap_s: float = 0.25        # no valid detection for this long -> drop track
+    max_jump_m: float = 0.85       # per-frame jump beyond this -> outlier point
+    min_points: int = 4            # points before a throw can be confirmed (~0.10-0.13 s at 30 fps)
     min_speed: float = 1.0         # m/s total speed
-    max_speed: float = 14.0        # m/s total speed
+    max_speed: float = 18.0        # m/s total speed
     approach_sign: int = -1        # -1: Y decreases toward the robot/cameras
     min_approach_speed: float = 0.4  # m/s along Y toward robot
-    max_z_rms: float = 0.07        # m, rms of gravity-constrained vertical fit
-    max_xy_rms: float = 0.07       # m, rms of linear horizontal fit
-    min_duration_s: float = 0.16   # track must span at least this long before confirming
-    curvature_min_duration_s: float = 0.16  # apply free-fall curvature check beyond this span
-    reconsider_min_duration_s: float = 0.30  # re-check curvature on longer baseline
-    curvature_tol: float = 18.0    # m/s^2 allowed deviation of fitted Z accel from -g
+    max_z_rms: float = 0.08        # m, rms of gravity-constrained vertical fit
+    max_xy_rms: float = 0.08       # m, rms of linear horizontal fit
+    min_duration_s: float = 0.10   # track must span at least this long before confirming
+    curvature_min_duration_s: float = 0.10  # apply free-fall curvature check on confirmation
+    reconsider_min_duration_s: float = 0.24  # re-check curvature on longer baseline
+    curvature_tol: float = 8.5     # m/s^2 allowed deviation from -g (rejects acc~0 stationary/walkers)
 
 
 @dataclass
@@ -52,9 +52,9 @@ class PredictorConfig:
 
 @dataclass
 class EngineConfig:
-    send_sigma_m: float = 0.15     # send first command once 1-sigma landing error < this
-    max_wait_s: float = 0.30       # ...or after this much tracking time regardless
-    min_ttl_s: float = 0.06        # too late to move below this
+    send_sigma_m: float = 0.22     # send first command once 1-sigma landing error < this
+    max_wait_s: float = 0.16       # ...or after this much tracking time regardless
+    min_ttl_s: float = 0.05        # too late to move below this
     latency_s: float = 0.08        # camera+USB+processing+serial latency to subtract
     min_update_delta_m: float = 0.02   # don't resend if target moved less than this
     hold_after_impact_s: float = 0.40  # stay put this long after predicted impact
@@ -68,10 +68,6 @@ class EngineConfig:
     # robot dynamics for the reachability estimate
     max_accel: float = 3.6         # m/s^2; conservative firmware braking acceleration (0.6 * MAX_LIN_DECEL)
     max_speed: float = 0.9         # m/s; firmware POS_MAX_V for autonomous position moves
-    max_turn_rate: float = 2.0    # rad/s; conservative vs firmware POS_MAX_W=3.0
-    max_turn_accel: float = 10.0  # rad/s^2; conservative vs firmware MAX_ANG_ACCEL=20.0
-    drive_heading_tolerance_rad: float = 0.35  # firmware HEAD_DRIVE_RAD
-    turn_time_margin: float = 1.25
 
 
 @dataclass

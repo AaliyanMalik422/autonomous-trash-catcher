@@ -31,7 +31,7 @@ def capture(a):
                          max_skew_s=0.05)   # hold the board still while saving
     n, seq = 0, -1
     pattern = (a.cols, a.rows)
-    rotate_180 = getattr(a, "rotate_180", True)
+    rotate_180 = bool(getattr(a, "rotate_180", False))
     while True:
         r = cams.read(seq)
         if r is None:
@@ -86,6 +86,34 @@ def solve(a):
     _, K2, D2, _, _ = cv2.calibrateCamera(obj, pr, size, None, None)[:5]
     rms, K1, D1, K2, D2, R, T, _, _ = cv2.stereoCalibrate(
         obj, pl, pr, K1, D1, K2, D2, size, flags=cv2.CALIB_FIX_INTRINSIC, criteria=crit)
+    drop_limit = max(0, min(getattr(a, "prune", 0), len(obj) - 10))
+    if drop_limit > 0:
+        keep = list(range(len(obj)))
+        for _ in range(drop_limit):
+            if rms <= getattr(a, "target_rms", 0.6):
+                break
+            best_pos, best_rms = None, rms
+            for pos in range(len(keep)):
+                sub = [keep[j] for j in range(len(keep)) if j != pos]
+                r_sub = cv2.stereoCalibrate(
+                    [obj[i] for i in sub], [pl[i] for i in sub], [pr[i] for i in sub],
+                    K1, D1, K2, D2, size, flags=cv2.CALIB_FIX_INTRINSIC, criteria=crit)[0]
+                if r_sub < best_rms:
+                    best_rms, best_pos = r_sub, pos
+            if best_pos is None:
+                break
+            keep.pop(best_pos)
+            obj = [obj[i] for i in range(len(obj)) if i in keep] if False else [obj[i] for i in keep]
+            pl = [pl[i] for i in keep]
+            pr = [pr[i] for i in keep]
+            keep = list(range(len(obj)))
+            _, K1, D1, _, _ = cv2.calibrateCamera(obj, pl, size, None, None)[:5]
+            _, K2, D2, _, _ = cv2.calibrateCamera(obj, pr, size, None, None)[:5]
+            rms, K1, D1, K2, D2, R, T, _, _ = cv2.stereoCalibrate(
+                obj, pl, pr, K1, D1, K2, D2, size, flags=cv2.CALIB_FIX_INTRINSIC, criteria=crit)
+    # Joint refinement improves epipolar alignment when the two phones have slightly different lenses.
+    rms, K1, D1, K2, D2, R, T, _, _ = cv2.stereoCalibrate(
+        obj, pl, pr, K1, D1, K2, D2, size, flags=cv2.CALIB_USE_INTRINSIC_GUESS, criteria=crit)
     R1, R2, P1, P2, Q, _, _ = cv2.stereoRectify(K1, D1, K2, D2, size, R, T, alpha=0)
     m1 = cv2.initUndistortRectifyMap(K1, D1, R1, P1, size, cv2.CV_16SC2)
     m2 = cv2.initUndistortRectifyMap(K2, D2, R2, P2, size, cv2.CV_16SC2)
@@ -106,11 +134,15 @@ if __name__ == "__main__":
     c.add_argument("--cols", type=int, default=9)
     c.add_argument("--rows", type=int, default=6)
     c.add_argument("--out", default="calib_images")
+    c.add_argument("--rotate-180", action="store_true", help="rotate captured frames 180 deg")
     s = sub.add_parser("solve")
     s.add_argument("--images", default="calib_images")
     s.add_argument("--cols", type=int, default=9)
     s.add_argument("--rows", type=int, default=6)
     s.add_argument("--square", type=float, default=0.025)
     s.add_argument("--out", default="stereo_calib.npz")
+    s.add_argument("--prune", type=int, default=0,
+                   help="drop up to N worst outlier pairs while stereo RMS > target_rms")
+    s.add_argument("--target-rms", type=float, default=0.6)
     args = ap.parse_args()
     capture(args) if args.cmd == "capture" else solve(args)

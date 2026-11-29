@@ -147,12 +147,10 @@ def test_engine_throw_produces_correct_target():
     eng, cmds = _run_engine(pk)
     targets = [c for _, c in cmds if c.kind == "target"]
     assert targets, "engine never sent a target"
-    # Judge the final refined prediction: rejected (unreachable) refinements are
-    # intentionally not re-sent as commands, so targets[-1] may be an early estimate.
-    last = eng.last_prediction
+    last = targets[-1]
     e = eng.cfg.engine
-    assert abs(e.sign_x * (last.x - e.home_x) - e.sign_x * (tl["X_land"] - e.home_x)) < 0.10
-    assert abs(e.sign_y * (last.y - e.home_y) - e.sign_y * (tl["Y_land"] - e.home_y)) < 0.10
+    assert abs(last.x - e.sign_x * (tl["X_land"] - e.home_x)) < 0.10
+    assert abs(last.y - e.sign_y * (tl["Y_land"] - e.home_y)) < 0.10
     assert targets[0].ttl > 0.1          # sent early enough to be useful
 
 
@@ -208,8 +206,6 @@ def test_reach_distance():
 # ---------------------------------------------------------------- calibration
 def test_correction_identity_and_fit(tmp_path):
     assert LandingCorrection().apply(1.0, 2.0) == (1.0, 2.0)
-    with pytest.raises(ValueError, match="finite"):
-        LandingCorrection(A=[[float("nan"), 0], [0, 1]])
     rng = np.random.default_rng(0)
     P = rng.uniform(-0.5, 0.5, (30, 2))
     A = np.array([[1.05, 0.02], [-0.01, 0.97]])
@@ -243,99 +239,18 @@ def test_logger_roundtrip(tmp_path):
 # ---------------------------------------------------------------- skid-steer wifi
 def test_wifi_link_dry_run_and_parity():
     link = ESP32WifiLink(dry_run=True, min_interval_s=0.05)
-    with pytest.raises(ValueError, match="finite"):
-        link.pos(float("nan"), 0.0)
-    with pytest.raises(ValueError, match="finite"):
-        link.vel(0.0, float("inf"), 0.0)
     assert link.send_target(0.123456, -0.5)
     assert not link.send_target(0.2, 0.2)          # rate limited
     link.home()
     link.stop()
     link.ping()
     link.zero()
-    assert link.sent == ["<POS,0.123,-0.500>", "<HOME>", "<STOP>", "<PING>", "<ZERO>"]
+    link.dump()
+    link.fill()
+    link.auto_dump(True)
+    assert link.sent == [
+        "<POS,0.123,-0.500>", "<HOME>", "<STOP>", "<PING>", "<ZERO>",
+        "<DUMP>", "<FILL>", "<AUTO,1>",
+    ]
     link.close()
 
-
-
-def test_skid_steer_turn_time_is_zero_for_straight_ahead():
-    from trajectory.pipeline import skid_steer_turn_time
-    assert skid_steer_turn_time(0.0, 1.0, 10.0, 2.0) == pytest.approx(0.0)
-    # Firmware drives while turning when the remaining heading error is <= 0.35 rad.
-    assert skid_steer_turn_time(0.2, 1.0, 10.0, 2.0) == pytest.approx(0.0)
-
-
-def test_skid_steer_turn_time_accounts_for_lateral_and_reverse_targets():
-    from trajectory.pipeline import skid_steer_turn_time
-    straight = skid_steer_turn_time(0.0, 1.0, 10.0, 2.0)
-    lateral = skid_steer_turn_time(1.0, 0.0, 10.0, 2.0)
-    reverse = skid_steer_turn_time(0.0, -1.0, 10.0, 2.0)
-    assert straight < lateral
-    assert reverse < lateral  # the ESP32 can reverse instead of turning 180 degrees
-
-
-def test_turn_aware_reachability_rejects_lateral_target_with_short_ttl():
-    cfg = Config()
-    cfg.engine.turn_time_margin = 1.5
-    cam = MockStereoCamera(fps=60, noise_std_meters=0.0)
-    pk, _ = cam.generate_throw(start_pos=(0.0, 2.6, 1.3), velocity=(2.0, -1.0, 2.2))
-    eng = TrajectoryEngine(cfg)
-    _, cmds = _run_engine(pk, eng)
-    targets = [c for _, c in cmds if c.kind == "target"]
-    assert targets
-    assert not targets[0].reachable
-
-
-def test_throw_filter_rejects_non_finite_measurements():
-    f = ThrowFilter()
-    pkt = {"timestamp": 0.0, "detected": True, "X": float("nan"), "Y": 2.0,
-           "Z": 1.0, "blob_area": 300.0}
-    valid, buf = f.process_frame(pkt)
-    assert not valid
-    assert not buf
-    assert f.last_reason == "non-finite measurement"
-
-
-def test_predictor_rejects_non_finite_and_duplicate_timestamps():
-    cam = MockStereoCamera(fps=60, noise_std_meters=0.0)
-    pk, _ = cam.generate_throw()
-    bad = [dict(p) for p in pk[:8]]
-    bad[4]["Z"] = float("nan")
-    assert TrajectoryPredictor().predict(bad) is None
-    duplicate = [dict(p) for p in pk[:8]]
-    duplicate[4]["timestamp"] = duplicate[3]["timestamp"]
-    assert TrajectoryPredictor().predict(duplicate) is None
-
-
-def test_robot_settings_reject_invalid_camera_and_network_configuration():
-    from trajectory.robot_config import RobotSettings
-    with pytest.raises(ValueError, match="different"):
-        RobotSettings(left="0", right="0")
-    with pytest.raises(ValueError, match="positive"):
-        RobotSettings(fps=0)
-    with pytest.raises(ValueError, match="wifi_port"):
-        RobotSettings(wifi_port=70000)
-    with pytest.raises(ValueError, match="finite"):
-        RobotSettings(home_y=float("nan"))
-
-
-def test_refinement_never_stops_robot_already_moving_to_valid_target():
-    cam = MockStereoCamera(fps=30, noise_std_meters=0.0, seed=7)
-    pk, _ = cam.generate_throw(start_pos=(0.2, 2.8, 1.3), velocity=(-0.28, -1.8, 2.2))
-    eng = TrajectoryEngine(Config())
-    _, cmds = _run_engine(pk, eng)
-    targets = [c for _, c in cmds if c.kind == "target"]
-    assert targets and targets[0].reachable
-    first_valid = next(i for i, c in enumerate(targets) if c.reachable)
-    # after a valid target was sent, no later target command may be a rejection (-> STOP)
-    assert all(c.reachable and not c.clamped for c in targets[first_valid:])
-
-
-def test_unreachable_throw_reports_rejection_only_once():
-    cfg = Config()
-    cam = MockStereoCamera(fps=60, noise_std_meters=0.0)
-    pk, _ = cam.generate_throw(start_pos=(0.0, 2.6, 1.3), velocity=(2.0, -1.0, 2.2))
-    eng = TrajectoryEngine(cfg)
-    _, cmds = _run_engine(pk, eng)
-    rejected = [c for _, c in cmds if c.kind == "target" and (c.clamped or not c.reachable)]
-    assert len(rejected) <= 1

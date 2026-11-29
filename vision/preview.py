@@ -42,11 +42,10 @@ def throw_stats(track):
     return len(track), span, speed, float(acc), rms
 
 
-def throw_like(track, min_speed=250.0, acc_range=(300.0, 12000.0), max_rms_px=4.0,
-               min_points=5, span_range=(0.2, 0.9)):
+def throw_like(track, min_speed=220.0, acc_range=(300.0, 14000.0), max_rms_px=8.0,
+               min_points=5, span_range=(0.12, 1.2)):
     """Is this 2D track a thrown object? Fast, curving DOWNWARD in the image like free fall,
     and well described by a parabola (hand waves / swinging arms are not).
-    Works down to ~15 fps (needs >= 5 points spanning 0.2-0.9 s).
     """
     st = throw_stats(track)
     if st is None:
@@ -66,6 +65,10 @@ def run(a, capture=None, max_seconds=None, show=True):
     flight, flight_was_throw, thrown_until = [], False, 0.0
     os.makedirs(a.save_dir, exist_ok=True)
     saved = len([f for f in os.listdir(a.save_dir) if f.endswith(".json")])
+    raw_writer = None
+    if getattr(a, "record_raw", None):
+        os.makedirs(os.path.dirname(a.record_raw) or ".", exist_ok=True)
+        raw_writer = cv2.VideoWriter(a.record_raw, cv2.VideoWriter_fourcc(*"mp4v"), 30.0, (a.width, a.height))
     last, seq, stamps, fps = None, -1, collections.deque(maxlen=30), 0.0
     last_frame_wall, n_saved_now = time.monotonic(), 0
     t_start = time.monotonic()
@@ -76,16 +79,19 @@ def run(a, capture=None, max_seconds=None, show=True):
             items = [i for i in cam.snapshot() if i[2] > seq]
             if not items:
                 if show:
-                    blank = np.zeros((a.height, a.width, 3), np.uint8)
-                    msg = "NO VIDEO - reconnecting..." if time.monotonic() - last_frame_wall > 1.0 else "waiting..."
-                    cv2.putText(blank, msg, (20, a.height // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
-                    cv2.imshow("ball detector preview", blank)
+                    if seq < 0 or time.monotonic() - last_frame_wall > 1.0:
+                        blank = np.zeros((a.height, a.width, 3), np.uint8)
+                        msg = "NO VIDEO - reconnecting..." if time.monotonic() - last_frame_wall > 1.0 else "waiting..."
+                        cv2.putText(blank, msg, (20, a.height // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+                        cv2.imshow("ball detector preview", blank)
                     if cv2.waitKey(10) & 0xFF == ord("q"):
                         break
                 else:
                     time.sleep(0.005)
                 continue
             for t_f, frame, seq in items:                  # process every new frame, oldest first
+                if raw_writer is not None:
+                    raw_writer.write(frame)
                 last_frame_wall = time.monotonic()
                 stamps.append(t_f)
                 if len(stamps) >= 5:
@@ -94,6 +100,19 @@ def run(a, capture=None, max_seconds=None, show=True):
                 vis = frame.copy()
                 if res is not None:
                     cx, cy, area = res
+                    if track and (t_f - track[-1][0] > 0.25 or
+                                  np.hypot(cx - track[-1][1], cy - track[-1][2]) > 140.0):
+                        track.clear()
+                        trail.clear()
+                    if flight and t_f - flight[-1][0] > 0.35:
+                        if flight_was_throw and len(flight) >= 5:
+                            saved += 1
+                            n_saved_now += 1
+                            path = os.path.join(a.save_dir, f"throw_{saved:04d}.json")
+                            with open(path, "w") as f:
+                                json.dump(flight, f)
+                            print(f"[saved] {path}  ({len(flight)} points)")
+                        flight, flight_was_throw = [], False
                     last = (cx, cy)
                     track.append((t_f, cx, cy))
                     if throw_like(list(track)):
@@ -147,7 +166,17 @@ def run(a, capture=None, max_seconds=None, show=True):
                 if k == ord("s"):
                     cv2.imwrite(f"preview_{int(time.time())}.png", panel)
     finally:
+        if flight_was_throw and len(flight) >= 5:
+            saved += 1
+            n_saved_now += 1
+            path = os.path.join(a.save_dir, f"throw_{saved:04d}.json")
+            with open(path, "w") as f:
+                json.dump(flight, f)
+            print(f"[saved] {path}  ({len(flight)} points)")
         cam.release()
+        if raw_writer is not None:
+            raw_writer.release()
+            print(f"[saved raw video] {a.record_raw}")
         if show:
             cv2.destroyAllWindows()
     return n_saved_now
@@ -156,12 +185,14 @@ def run(a, capture=None, max_seconds=None, show=True):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", default="0")
-    ap.add_argument("--min-area", type=float, default=60.0)
-    ap.add_argument("--max-area", type=float, default=2500.0)
+    ap.add_argument("--min-area", type=float, default=65.0)
+    ap.add_argument("--max-area", type=float, default=15000.0)
     ap.add_argument("--width", type=int, default=640)
     ap.add_argument("--height", type=int, default=480)
     ap.add_argument("--save-dir", default="logs/real_throws",
                     help="every detected throw (image track) is saved here for check_throw_prediction")
+    ap.add_argument("--record-raw", default=None,
+                    help="optional MP4 path to record unannotated camera frames for offline debugging")
     run(ap.parse_args())
 
 

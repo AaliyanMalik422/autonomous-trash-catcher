@@ -9,7 +9,6 @@ States:  IDLE -> TRACKING -> ACTIVE -> COOLDOWN -> IDLE
   COOLDOWN      : ignore input briefly so the thrown object / catch does not retrigger.
 """
 from dataclasses import dataclass
-import math
 from typing import Optional
 
 from .calibration import LandingCorrection, ThrowLogger
@@ -36,42 +35,10 @@ def reach_distance(ttl: float, max_accel: float, max_speed: float) -> float:
     """Farthest the robot can travel from rest in `ttl` seconds."""
     if ttl <= 0:
         return 0.0
-    if max_accel <= 0 or max_speed <= 0:
-        raise ValueError("max_accel and max_speed must be positive")
     t_acc = max_speed / max_accel
     if ttl <= t_acc:
         return 0.5 * max_accel * ttl * ttl
     return 0.5 * max_accel * t_acc ** 2 + max_speed * (ttl - t_acc)
-
-
-def skid_steer_turn_time(x: float, y: float, max_turn_accel: float,
-                         max_turn_rate: float, drive_heading_tolerance_rad: float = 0.35) -> float:
-    """Conservative rest-to-heading time before a skid-steer can drive to (x, y).
-
-    Mirrors the ESP32 controller's choice to reverse when a target bearing is
-    more than 90 degrees away. Uses a triangular/trapezoidal angular-velocity
-    profile; controller-specific settling is covered by the safety margin.
-    """
-    if max_turn_accel <= 0 or max_turn_rate <= 0:
-        raise ValueError("turn acceleration and turn rate must be positive")
-    distance = (x * x + y * y) ** 0.5
-    if distance <= 1e-9:
-        return 0.0
-    angle = abs(math.atan2(-x, y))
-    if angle > math.pi / 2:
-        angle = math.pi - angle
-    if drive_heading_tolerance_rad < 0 or drive_heading_tolerance_rad >= math.pi / 2:
-        raise ValueError("drive_heading_tolerance_rad must be in [0, pi/2)")
-    # The firmware begins driving once heading error is within HEAD_DRIVE_RAD;
-    # only the remaining angle consumes turn-only time.
-    angle = max(0.0, angle - drive_heading_tolerance_rad)
-    if angle <= 1e-9:
-        return 0.0
-    ramp_angle = max_turn_rate * max_turn_rate / max_turn_accel
-    if angle <= ramp_angle:
-        return 2.0 * (angle / max_turn_accel) ** 0.5
-    ramp_time = max_turn_rate / max_turn_accel
-    return 2.0 * ramp_time + (angle - ramp_angle) / max_turn_rate
 
 
 class TrajectoryEngine:
@@ -91,8 +58,6 @@ class TrajectoryEngine:
         self._t_cooldown_end = 0.0
         self._sent_xy = None
         self._logged = False
-        self._moving = False        # a reachable target is already being driven to
-        self._rejected = False      # an unreachable/clamped target was already reported (STOP sent)
 
     # ---------------------------------------------------------------- helpers
     def _to_robot_frame(self, cx, cy):
@@ -109,13 +74,7 @@ class TrajectoryEngine:
         cx, cy = self.correction.apply(pred.x, pred.y)
         rx, ry, clamped = self._to_robot_frame(cx, cy)
         dist = (rx * rx + ry * ry) ** 0.5
-        turn_time = skid_steer_turn_time(
-            rx, ry, e.max_turn_accel, e.max_turn_rate, e.drive_heading_tolerance_rad
-        )
-        available_drive_time = max(0.0, ttl_eff - e.turn_time_margin * turn_time)
-        reachable = (not clamped) and dist <= reach_distance(
-            available_drive_time, e.max_accel, e.max_speed
-        )
+        reachable = (not clamped) and dist <= reach_distance(ttl_eff, e.max_accel, e.max_speed)
         return Command("target", rx, ry, ttl_eff, pred.sigma, reachable, clamped, pred)
 
     def _finish(self, t) -> Optional[Command]:
@@ -123,8 +82,6 @@ class TrajectoryEngine:
         self._t_cooldown_end = t + self.cfg.engine.cooldown_s
         self.filter.reset()
         self._sent_xy = None
-        self._moving = False
-        self._rejected = False
         return Command("home") if self.cfg.engine.return_home else None
 
     # ------------------------------------------------------------------- API
@@ -185,8 +142,6 @@ class TrajectoryEngine:
         self._t_impact = pred.t_impact
         self._sent_xy = (cmd.x, cmd.y)
         self.last_command = cmd
-        self._moving = cmd.reachable and not cmd.clamped
-        self._rejected = not self._moving
         if self.logger and not self._logged:
             self.logger.log(pred, ttl_eff)
             self._logged = True
@@ -203,16 +158,6 @@ class TrajectoryEngine:
         if ttl_eff < e.min_ttl_s:
             return None
         cmd = self._make_command(pred, ttl_eff)
-        if not cmd.reachable or cmd.clamped:
-            # Reach is computed from rest at home, but the robot may already be part-way
-            # there. Never cancel a move in progress with STOP just because the remaining
-            # time shrank; keep the last valid target. Report a rejection only once.
-            if self._moving or self._rejected:
-                return None
-            self._rejected = True
-            self._sent_xy = (cmd.x, cmd.y)
-            self.last_command = cmd
-            return cmd
         if self._sent_xy is not None:
             dx = cmd.x - self._sent_xy[0]
             dy = cmd.y - self._sent_xy[1]
@@ -220,6 +165,4 @@ class TrajectoryEngine:
                 return None
         self._sent_xy = (cmd.x, cmd.y)
         self.last_command = cmd
-        self._moving = True
-        self._rejected = False
         return cmd

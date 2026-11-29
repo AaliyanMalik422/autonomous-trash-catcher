@@ -24,17 +24,28 @@ Source = Union[int, str]
 def open_capture(source: Source, width=640, height=480, fps=30, fourcc="MJPG"):
     """cv2.VideoCapture with short network timeouts (the default waits 30 s on a dead stream)."""
     if isinstance(source, str):
-        try:
-            cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG,
-                                   [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
-                                    cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2500])
-        except Exception:
-            cap = cv2.VideoCapture()
-        # Some phone-stream backends (and OpenCV builds) do not expose FFmpeg.
-        # Retry with OpenCV's normal backend rather than leaving a valid URL unusable.
-        if not cap.isOpened():
-            cap.release()
-            cap = cv2.VideoCapture(source)
+        if source.startswith("/dev/video"):
+            # OpenCV's CAP_V4L2 backend requires an integer device index rather than a path string.
+            rem = source[len("/dev/video"):]
+            cap = cv2.VideoCapture(int(rem), cv2.CAP_V4L2) if rem.isdigit() else cv2.VideoCapture()
+            if not cap.isOpened():
+                cap.release()
+                cap = cv2.VideoCapture(source)
+            if not cap.isOpened():
+                cap = cv2.VideoCapture(f"v4l2:{source}", cv2.CAP_FFMPEG,
+                                       [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                                        cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2500])
+            if cap.isOpened():
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+                cap.set(cv2.CAP_PROP_FPS, fps)
+        else:
+            try:
+                cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG,
+                                       [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+                                        cv2.CAP_PROP_READ_TIMEOUT_MSEC, 2500])
+            except Exception:
+                cap = cv2.VideoCapture(source)
     else:
         cap = cv2.VideoCapture(source, cv2.CAP_ANY)
         if cap.isOpened():
@@ -54,9 +65,8 @@ def parse_source(s) -> Source:
     if s.isdigit():
         return int(s)
     if s.startswith("/dev/video"):
-        rem = s[len("/dev/video"):]
-        if rem.isdigit():
-            return int(rem)
+        # For virtual loopback devices keep the full path string rather than converting to an int index.
+        return s
     return s
 
 
@@ -112,10 +122,8 @@ class _Source:
 
     RECONNECT_AFTER_S = 3.0
 
-    def __init__(self, source: Source, width, height, fps, fourcc="MJPG", capture=None,
-                 rotate_180=False):
+    def __init__(self, source: Source, width, height, fps, fourcc="MJPG", capture=None):
         self.source, self.w, self.h, self.fps, self.fourcc = source, width, height, fps, fourcc
-        self.rotate_180 = bool(rotate_180)
         self.cap = capture
         self._injected = capture is not None
         if self.cap is None:
@@ -149,8 +157,6 @@ class _Source:
             t = time.monotonic()
             if ok:
                 ok, frame = self.cap.retrieve()
-            if ok and frame is not None and self.rotate_180:
-                frame = cv2.rotate(frame, cv2.ROTATE_180)
             if not ok or frame is None:
                 if not self._injected and t - self.last_ok > self.RECONNECT_AFTER_S:
                     self._reconnect()
@@ -175,25 +181,16 @@ class _Source:
 class StereoCameras:
     def __init__(self, left: Source = 0, right: Source = 1, width=640, height=480, fps=30,
                  swap=False, fourcc="MJPG", right_offset_s: float = 0.0,
-                 max_skew_s: Optional[float] = None, captures=None,
-                 left_rotate_180=False, right_rotate_180=False):
+                 max_skew_s: Optional[float] = None, captures=None):
         left, right = parse_source(left), parse_source(right)
-        left_rotate_180, right_rotate_180 = bool(left_rotate_180), bool(right_rotate_180)
         if swap:
             left, right = right, left
-            left_rotate_180, right_rotate_180 = right_rotate_180, left_rotate_180
         self.right_offset_s = right_offset_s
         # allow up to ~0.6 of a frame period of skew by default
         self.max_skew_s = max_skew_s if max_skew_s is not None else 0.6 / max(fps, 1)
         caps = captures or (None, None)
-        self.L = _Source(left, width, height, fps, fourcc, caps[0],
-                         rotate_180=left_rotate_180)
-        try:
-            self.R = _Source(right, width, height, fps, fourcc, caps[1],
-                             rotate_180=right_rotate_180)
-        except Exception:
-            self.L.release()
-            raise
+        self.L = _Source(left, width, height, fps, fourcc, caps[0])
+        self.R = _Source(right, width, height, fps, fourcc, caps[1])
         self.skew_log = collections.deque(maxlen=200)
         self.last_times = (0.0, 0.0)   # (left, right+offset) capture times of the last pair returned
 

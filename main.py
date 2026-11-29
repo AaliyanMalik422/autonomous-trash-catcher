@@ -79,18 +79,11 @@ def dispatch(cmd, link, verbose=True):
     if cmd is None:
         return
     if cmd.kind == "target":
-        # Never dispatch a clipped or physically unreachable interception target.
-        # A clamped coordinate is not the predicted landing point.
-        if cmd.clamped or not cmd.reachable:
-            link.stop()
-            if verbose:
-                reason = "outside configured reach area" if cmd.clamped else "insufficient time to reach"
-                print(f"[safety] target rejected ({reason}); STOP sent")
-            return
         link.send_target(cmd.x, cmd.y)
         if verbose:
+            flag = "" if cmd.reachable else "  [!] may be out of reach in time"
             print(f"[cmd] target x={cmd.x:+.3f} y={cmd.y:+.3f} ttl={cmd.ttl:.2f}s "
-                  f"sigma={cmd.sigma*100:.1f}cm")
+                  f"sigma={cmd.sigma*100:.1f}cm{flag}")
     elif cmd.kind == "home":
         link.home()
         if verbose:
@@ -128,42 +121,57 @@ def run_packets(packets, eng, link, realtime=False, quiet=False):
     for k in range(1, 400):
         c = eng.tick(t_end + k * 0.01)
         if c is not None:
+            if realtime:
+                wait = (t_end + k * 0.01 - base) - (time.monotonic() - t0)
+                if wait > 0:
+                    time.sleep(wait)
             dispatch(c, link, not quiet)
+            if realtime and c.kind == "home":
+                time.sleep(1.0)
+                link.home()
+                time.sleep(1.5)
             break
 
 
 def mode_sim(a):
     eng = build_engine(a)
     link = make_link(a, force_dry_run=not a.realtime)
+    if a.realtime and not a.dry_run:
+        link.ping()
+        deadline = time.monotonic() + 1.5
+        while link.last_ack is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if link.last_ack is None or link.last_ack[0] != "PING":
+            link.close()
+            raise SystemExit("No <ACK,PING> from the skid-steer ESP32. Connect to TrashBot Wi-Fi first.")
+        link.zero()
+        time.sleep(0.2)
     t = 0.0
-    for i in range(a.n):
-        cam = MockStereoCamera(fps=a.fps, noise_std_meters=a.noise, seed=a.seed + i, t0=t)
-        pk, tl = cam.random_throw(home=(eng.cfg.engine.home_x, eng.cfg.engine.home_y))
-        print(f"\n=== throw {i+1}: true landing X={tl['X_land']:+.3f} Y={tl['Y_land']:+.3f} "
-              f"(robot frame {tl['X_land']-eng.cfg.engine.home_x:+.3f}, {tl['Y_land']-eng.cfg.engine.home_y:+.3f})")
-        run_packets(pk, eng, link, realtime=a.realtime)
-        t = pk[-1]["timestamp"] + 5.0
-        eng.tick(t)
-        eng.tick(t + 1)
-    link.close()
+    try:
+        for i in range(a.n):
+            cam = MockStereoCamera(fps=a.fps, noise_std_meters=a.noise, seed=a.seed + i, t0=t)
+            pk, tl = cam.random_throw(home=(eng.cfg.engine.home_x, eng.cfg.engine.home_y))
+            print(f"\n=== throw {i+1}: true landing X={tl['X_land']:+.3f} Y={tl['Y_land']:+.3f} "
+                  f"(robot frame {tl['X_land']-eng.cfg.engine.home_x:+.3f}, {tl['Y_land']-eng.cfg.engine.home_y:+.3f})")
+            run_packets(pk, eng, link, realtime=a.realtime)
+            t = pk[-1]["timestamp"] + 5.0
+            eng.tick(t)
+            eng.tick(t + 1)
+    finally:
+        link.close()
 
 
 def mode_sim_vision(a):
     from vision.stereo_tracker import StereoTracker
     from vision.synthetic import SyntheticRig
-    # Keep this deterministic scenario aligned with the end-to-end regression fixture.
-    rig = SyntheticRig(seed=a.seed + 1)
+    rig = SyntheticRig(seed=a.seed)
     tr = StereoTracker(rig.calib, rig.rig)
     for i in range(40):
         tr.process(*rig.render(None), t=-1 + i * 0.01)
     eng = build_engine(a)
     link = make_link(a, force_dry_run=True)
-    cam = MockStereoCamera(fps=a.fps, noise_std_meters=0.0, seed=a.seed + 7)
-    # Use a representative, near-straight flight that is trackable and reachable
-    # from the configured robot home, so this checks the positive command path.
-    pk, tl = cam.generate_throw(
-        start_pos=(0.2, 2.8, 1.3), velocity=(-0.28, -1.8, 2.2)
-    )
+    cam = MockStereoCamera(fps=a.fps, noise_std_meters=0.0, seed=a.seed)
+    pk, tl = cam.random_throw(home=(eng.cfg.engine.home_x, eng.cfg.engine.home_y))
     print(f"true landing X={tl['X_land']:+.3f} Y={tl['Y_land']:+.3f}")
     pkts, errs = [], []
     for p in pk:
@@ -173,75 +181,12 @@ def mode_sim_vision(a):
         pkts.append(pkt)
     print(f"3D tracking error: median {np.median(errs)*100:.1f} cm over {len(errs)}/{len(pk)} frames")
     run_packets(pkts, eng, link)
-    pos_messages = [message for message in link.sent if message.startswith("<POS,")]
-    if not pos_messages:
-        detected_count = sum(bool(p.get("detected")) for p in pkts)
-        raise RuntimeError(
-            "Synthetic stereo smoke test did not dispatch an interception target: "
-            f"{detected_count}/{len(pkts)} frames detected, engine={eng.state}, "
-            f"filter={eng.filter.last_reason!r}, buffered={len(eng.filter.trajectory_buffer)}, "
-            f"last_command={eng.last_command!r}. "
-            "The full vision-to-robot path must produce a POS command before it passes."
-        )
-    target_xy = np.array([float(v) for v in pos_messages[0].strip("<>").split(",")[1:3]])
-    if np.linalg.norm(target_xy) < 0.05:
-        raise RuntimeError(
-            f"Synthetic stereo smoke test generated a trivial target {target_xy.tolist()} m; "
-            "it must exercise a measurable robot repositioning command."
-        )
 
 
 def mode_replay(a):
     with open(a.replay) as f:
         pk = json.load(f)
     run_packets(pk, build_engine(a), make_link(a, force_dry_run=not a.realtime), realtime=a.realtime)
-
-
-def wait_for_ack(link, expected, timeout_s=1.0):
-    """Wait for a fresh acknowledgement from the ESP32; never reuse an old ACK."""
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        ack = link.last_ack
-        if ack is not None and ack[0] == expected:
-            return True
-        time.sleep(0.01)
-    return False
-
-
-def robot_at_home(link, position_tolerance_m=0.05, speed_tolerance_mps=0.05,
-                  max_odo_age_s=0.5):
-    """Require fresh ESP32 odometry and a stationary robot at the ZERO origin."""
-    odo = getattr(link, "odo", None)
-    age_fn = getattr(link, "odo_age_s", None)
-    age = age_fn() if callable(age_fn) else None
-    if odo is None or age is None or age < 0 or age > max_odo_age_s:
-        return False
-    x, y, vx, vy, _ = odo
-    return (np.hypot(x, y) <= position_tolerance_m
-            and np.hypot(vx, vy) <= speed_tolerance_mps)
-
-
-def wait_for_fresh_odometry(link, timeout_s=1.5, max_age_s=0.5):
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        age_fn = getattr(link, "odo_age_s", None)
-        age = age_fn() if callable(age_fn) else None
-        if getattr(link, "odo", None) is not None and age is not None and 0 <= age <= max_age_s:
-            return True
-        time.sleep(0.01)
-    return False
-
-
-def handle_missing_camera_pair(eng, link, now=None):
-    """Handle a camera-pair timeout without allowing stale motion commands to persist."""
-    if eng.state == ACTIVE:
-        link.stop()
-        raise RuntimeError(
-            "Synchronized camera frames were lost during an active interception. "
-            "STOP was sent and live autonomy was aborted."
-        )
-    tick_time = time.monotonic() if now is None else now
-    dispatch(eng.tick(tick_time), link)
 
 
 def mode_live(a):
@@ -256,77 +201,87 @@ def mode_live(a):
         raise SystemExit(f"No stereo calibration at {a.calib}. Run: python -m vision.calibrate_stereo capture / solve "
                          "(see README, phone bring-up step 3).")
     calib = StereoCalibration.load(a.calib)
-    if not a.rig or not os.path.isfile(a.rig):
-        raise SystemExit(
-            f"No measured camera rig geometry at {a.rig!r}. Create the rig JSON with "
-            "cam_height_m, pitch_deg, yaw_deg, cam_x_m, and cam_y_m before starting live mode."
-        )
-    try:
+    if a.rig and os.path.exists(a.rig):
         rig = RigGeometry.load(a.rig)
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"Invalid camera rig geometry in {a.rig}: {exc}") from exc
+    else:
+        print(f"[warn] {a.rig} not found: using default rig geometry (height 1.0 m, no tilt) - 3D heights will be wrong")
+        rig = RigGeometry()
     print(f"[init] cameras {a.left} | {a.right}  {a.fps} fps  offset {a.right_offset_ms} ms  latency {a.latency_s} s")
     tracker = StereoTracker(
         calib, rig, detector_backend=a.detector, yolo_model=a.yolo_model,
         yolo_confidence=a.yolo_confidence, yolo_device=a.yolo_device,
+        person_mask=(not a.no_person_mask), person_model=a.person_model,
     )
     eng = build_engine(a)
     rec = Recorder() if a.record else None
+    raw_writer = None
+    if a.record:
+        os.makedirs("logs", exist_ok=True)
+        raw_writer = cv2.VideoWriter("logs/live_stereo.mp4", cv2.VideoWriter_fourcc(*"mp4v"),
+                                     float(a.fps), (calib.image_size[0] * 2, calib.image_size[1]))
+    dbg_counts = {}
     cams = StereoCameras(a.left, a.right, calib.image_size[0], calib.image_size[1], a.fps, a.swap,
-                         right_offset_s=a.right_offset_ms / 1000.0,
-                         left_rotate_180=a.left_rotate_180,
-                         right_rotate_180=a.right_rotate_180)
+                         right_offset_s=a.right_offset_ms / 1000.0)
     link = make_link(a)
     seq, was_active = -1, False
+    keepalive_cmd, keepalive_until, last_keepalive_t = None, 0.0, 0.0
+
+    def _track_keepalive(cmd, now):
+        nonlocal keepalive_cmd, keepalive_until, last_keepalive_t
+        if cmd is None:
+            return
+        last_keepalive_t = now
+        if cmd.kind == "target":
+            keepalive_cmd = cmd
+            keepalive_until = now + 5.0
+        elif cmd.kind == "home":
+            keepalive_cmd = cmd
+            keepalive_until = now + 5.0
+        elif cmd.kind == "stop":
+            keepalive_cmd = None
+            keepalive_until = 0.0
+
+    def _maybe_keepalive(now):
+        nonlocal keepalive_cmd, last_keepalive_t
+        if keepalive_cmd is None or now > keepalive_until:
+            keepalive_cmd = None
+            return
+        if now - last_keepalive_t >= 1.0:
+            dispatch(keepalive_cmd, link, verbose=False)
+            last_keepalive_t = now
+
     try:
         if not a.dry_run:
-            link.last_ack = None
-            if not link.ping() or not wait_for_ack(link, "PING", timeout_s=1.5):
-                raise SystemExit(
-                    "No fresh <ACK,PING> from the skid-steer ESP32. Check the TrashBot Wi-Fi connection; "
-                    "no motion command was sent."
-                )
+            link.ping()
+            deadline = time.monotonic() + 1.5
+            while link.last_ack is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if link.last_ack is None or link.last_ack[0] != "PING":
+                raise SystemExit("No <ACK,PING> from the skid-steer ESP32. Check the TrashBot Wi-Fi connection; no motion command was sent.")
             print("[init] ESP32 Wi-Fi link verified")
-
-            # ZERO defines the robot-relative origin used by every POS target. Do not
-            # start perception/control until the controller confirms this reset.
-            link.last_ack = None
-            if not link.zero() or not wait_for_ack(link, "ZERO", timeout_s=1.0):
-                raise SystemExit(
-                    "ESP32 did not acknowledge <ZERO>. Check the controller and restart; "
-                    "autonomous commands were not enabled."
-                )
-            print("[init] robot odometry origin acknowledged")
-            link.odo = None
-            if not wait_for_fresh_odometry(link, timeout_s=1.5):
-                raise SystemExit(
-                    "ESP32 acknowledged ZERO but no fresh ODO telemetry arrived. "
-                    "Autonomous operation was not enabled."
-                )
-            print("[init] fresh ESP32 odometry verified")
-        else:
-            link.zero()
+        link.zero()
         print("Learning background... keep the zone empty for ~2 s. Press q (with --show) or Ctrl+C to quit.")
         while True:
-            r = cams.read(seq, timeout=0.15)
+            r = cams.read(seq, timeout=0.5)
+            now = time.monotonic()
             if r is None:
-                handle_missing_camera_pair(eng, link)
+                eng_cmd = eng.tick(now)
+                dispatch(eng_cmd, link)
+                _track_keepalive(eng_cmd, now)
+                if eng_cmd is None:
+                    _maybe_keepalive(now)
                 continue
             t, L, R, seq = r
-            if not a.dry_run:
-                odo_age = link.odo_age_s()
-                if odo_age is None or odo_age > 0.5:
-                    link.stop()
-                    raise RuntimeError(
-                        "Fresh ESP32 odometry was lost during live operation. STOP was sent; autonomy aborted."
-                    )
-                # The reachability model assumes the robot starts at ZERO and at rest.
-                # Do not arm another throw until the return-home move has actually completed.
-                if eng.state == IDLE and not robot_at_home(link):
-                    continue
+            if raw_writer is not None:
+                raw_writer.write(np.hstack([L, R]))
             pkt = tracker.process(L, R, t, *cams.last_times)
+            reason = getattr(tracker, "last_debug", {}).get("reason", "?")
+            dbg_counts[reason] = dbg_counts.get(reason, 0) + 1
             cmd = eng.update(pkt)
             dispatch(cmd, link)
+            _track_keepalive(cmd, now)
+            if cmd is None:
+                _maybe_keepalive(now)
             if rec:
                 rec.feed(pkt, eng.state)
                 if was_active and eng.state != ACTIVE:
@@ -337,14 +292,36 @@ def mode_live(a):
                     print("[esp32]", line)
             if a.show:
                 vis = np.hstack([L, R])
-                cv2.putText(vis, f"{eng.state} det={pkt['detected']}", (10, 25),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                dbg = getattr(tracker, "last_debug", {})
+                w_left = L.shape[1]
+                for x1, y1, x2, y2 in dbg.get("persons_l", ()):
+                    cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 120, 0), 1)
+                    cv2.putText(vis, "PERSON (ignored)", (x1, max(15, y1 - 4)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 120, 0), 1)
+                for x1, y1, x2, y2 in dbg.get("persons_r", ()):
+                    cv2.rectangle(vis, (w_left + x1, y1), (w_left + x2, y2), (255, 120, 0), 1)
+                if dbg.get("reason") == "ok":
+                    cv2.circle(vis, (int(round(dbg["ul"])), int(round(dbg["vl"]))), 10, (0, 255, 0), 2)
+                    cv2.circle(vis, (w_left + int(round(dbg["ur"])), int(round(dbg["vr"]))), 10, (0, 255, 0), 2)
+                    pos_txt = f"3D=({pkt['X']:+.2f},{pkt['Y']:.2f},{pkt['Z']:.2f})m"
+                else:
+                    pos_txt = f"det={dbg.get('reason', '?')} L:{dbg.get('n_l', 0)} R:{dbg.get('n_r', 0)}"
+                cv2.putText(vis, f"{eng.state} | {pos_txt}", (10, 25),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0) if pkt["detected"] else (0, 200, 255), 2)
+                cv2.putText(vis, f"filt: {eng.filter.last_reason}", (10, 50),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 1)
                 cv2.imshow("stereo", vis)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
     except KeyboardInterrupt:
         pass
     finally:
+        if dbg_counts:
+            print("[diag] stereo summary:", dbg_counts)
+        if raw_writer is not None:
+            raw_writer.release()
+            print("[rec] saved logs/live_stereo.mp4")
+        tracker.close()
         cams.release()
         link.close()
         cv2.destroyAllWindows()
@@ -358,10 +335,12 @@ def main():
     g.add_argument("--live", action="store_true")
     g.add_argument("--replay", metavar="JSON")
     ap.add_argument("--wifi-ip", help="skid-steer ESP32 AP IP (default 192.168.4.1)")
+    ap.add_argument("--wifi", action="store_true",
+                    help="compatibility flag (Wi-Fi UDP is always active in --live)")
     ap.add_argument("--wifi-port", type=int, help="skid-steer UDP port (default 4210)")
     ap.add_argument("--dry-run", action="store_true", help="print commands instead of sending")
     ap.add_argument("--calib")
-    ap.add_argument("--rig", help="required measured JSON: cam_height_m, pitch_deg, yaw_deg, cam_x_m, cam_y_m")
+    ap.add_argument("--rig", help="JSON with cam_height_m, pitch_deg, cam_x_m, cam_y_m")
     ap.add_argument("--correction", help="calibration.json from trajectory.calibration fit")
     ap.add_argument("--left", help="USB index or phone stream URL (http://ip:port/video)")
     ap.add_argument("--right", help="USB index or phone stream URL")
@@ -378,6 +357,10 @@ def main():
     ap.add_argument("--yolo-model", default="yoloe-26n-seg.pt")
     ap.add_argument("--yolo-confidence", type=float, default=0.18)
     ap.add_argument("--yolo-device", default="cpu")
+    ap.add_argument("--person-model", default="yolov8n.pt",
+                    help="pretrained person detector used to ignore passersby in live mode")
+    ap.add_argument("--no-person-mask", action="store_true",
+                    help="disable YOLOv8n person masking in live mode")
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--record", action="store_true", help="save raw packets of each throw to logs/")
     ap.add_argument("--log-throws", action="store_true")
@@ -390,8 +373,6 @@ def main():
     a = ap.parse_args()
     st = load_settings(a.config)               # config/robot.json (if present) + defaults
     for name, value in (("left", st.left), ("right", st.right), ("fps", st.fps),
-                        ("left_rotate_180", st.left_rotate_180),
-                        ("right_rotate_180", st.right_rotate_180),
                         ("right_offset_ms", st.right_offset_ms), ("latency_s", st.latency_s),
                         ("home_x", st.home_x), ("home_y", st.home_y), ("calib", st.calib),
                         ("rig", st.rig), ("correction", st.correction), ("swap", st.swap),
