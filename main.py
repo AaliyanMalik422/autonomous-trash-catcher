@@ -83,9 +83,8 @@ def dispatch(cmd, link, verbose=True):
     if cmd.kind == "target":
         link.send_target(cmd.x, cmd.y)
         if verbose:
-            flag = "" if cmd.reachable else "  [!] may be out of reach in time"
             print(f"[cmd] target x={cmd.x:+.3f} y={cmd.y:+.3f} ttl={cmd.ttl:.2f}s "
-                  f"sigma={cmd.sigma*100:.1f}cm{flag}")
+                  f"sigma={cmd.sigma*100:.1f}cm")
     elif cmd.kind == "home":
         link.home()
         if verbose:

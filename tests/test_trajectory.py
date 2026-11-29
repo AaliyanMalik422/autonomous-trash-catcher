@@ -193,8 +193,8 @@ def test_engine_clamps_out_of_reach():
 
 def test_reachability_uses_skid_steer_position_limits():
     cfg = Config()
-    assert cfg.engine.max_speed == pytest.approx(1.15)
-    assert cfg.engine.max_accel == pytest.approx(4.8)
+    assert cfg.engine.max_speed == pytest.approx(1.20)
+    assert cfg.engine.max_accel == pytest.approx(20.0)
 
 
 def test_reach_distance():

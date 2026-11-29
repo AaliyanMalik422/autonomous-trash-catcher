@@ -73,7 +73,7 @@
 constexpr uint32_t PWM_FREQ_HZ  = 20000;
 constexpr uint8_t  PWM_RES_BITS = 10;
 constexpr uint32_t PWM_MAX      = (1u << PWM_RES_BITS) - 1;
-constexpr float    MIN_DUTY     = 0.22f;   // duty to overcome 4WD skid-steer stiction on floor
+constexpr float    MIN_DUTY     = 0.26f;   // duty to overcome 4WD skid-steer stiction on floor
 constexpr float    MAX_DUTY     = 1.0f;    // lower (e.g. 0.8) to cap motor current
 
 // ---- Geometry ----
@@ -85,9 +85,9 @@ constexpr float HALF_TRACK     = 0.23f;   // calibrated from spin test (geometri
 
 // ---- Performance limits ----
 constexpr float MAX_WHEEL_MPS  = 1.2f;     // wheel surface speed at full duty, loaded
-constexpr float MAX_LIN_ACCEL  = 8.0f;     // m/s^2 (snappy catch acceleration)
-constexpr float MAX_LIN_DECEL  = 8.0f;     // m/s^2
-constexpr float MAX_ANG_ACCEL  = 30.0f;    // rad/s^2
+constexpr float MAX_LIN_ACCEL  = 25.0f;    // m/s^2 (reach full 1.20 m/s in 48 ms)
+constexpr float MAX_LIN_DECEL  = 25.0f;    // m/s^2
+constexpr float MAX_ANG_ACCEL  = 80.0f;    // rad/s^2
 
 // ---- Control loop ----
 constexpr uint32_t CONTROL_PERIOD_US = 5000;   // 200 Hz
@@ -95,9 +95,9 @@ constexpr uint32_t CMD_TIMEOUT_MS    = 250;    // no command for this long -> ra
 
 // ---- Position control (<POS,x,y>) ----
 constexpr float    POS_TOL_M       = 0.02f;   // arrived when closer than this
-constexpr float    LAT_TOL_M       = 0.09f;   // target this close to the car's own line -> just drive straight (matches +/-9cm basket width)
-constexpr float    POS_MAX_V       = 1.15f;   // m/s while going to a point
-constexpr float    POS_MAX_W       = 4.5f;    // rad/s while turning toward a point
+constexpr float    LAT_TOL_M       = 0.11f;   // target within +/-11cm of car line -> drive straight immediately
+constexpr float    POS_MAX_V       = 1.20f;   // m/s while going to a point (full MAX_WHEEL_MPS)
+constexpr float    POS_MAX_W       = 5.0f;    // rad/s while turning toward a point
 constexpr float    K_HEAD          = 6.0f;    // turn rate per radian of heading error
 constexpr float    HEAD_DRIVE_RAD  = 1.05f;   // curve while moving below ~60 deg instead of pausing to spin in place
 constexpr uint32_t POS_TIMEOUT_MS  = 4000;    // no new <POS>/<HOME> for this long -> stop
@@ -262,7 +262,7 @@ static void positionStep(float tx, float ty, bool alignHome, float &outY, float 
   const float lat  =  dx * c + dy * s;     // distance along the car's right axis
   const float dist = sqrtf(dx * dx + dy * dy);
 
-  const float aBrake = 0.6f * MAX_LIN_DECEL;
+  const float aBrake = 0.80f * MAX_LIN_DECEL;
   const float latTol = alignHome ? 0.025f : LAT_TOL_M;
   const float closeR = alignHome ? 0.05f  : 0.10f;
   const bool arrived = (dist < POS_TOL_M) || ((fabsf(lat) < latTol || dist < closeR) && fabsf(proj) < POS_TOL_M);
@@ -294,7 +294,7 @@ static void positionStep(float tx, float ty, bool alignHome, float &outY, float 
   if (fabsf(err) > PI / 2) { err = wrapPi(err + PI); dir = -1.0f; }
   outW = constrain(K_HEAD * err, -POS_MAX_W, POS_MAX_W);
   if (fabsf(err) > HEAD_DRIVE_RAD) outY = 0;
-  else outY = dir * fminf(POS_MAX_V, sqrtf(2.0f * aBrake * dist)) * (1.0f - 0.6f * fabsf(err) / HEAD_DRIVE_RAD);
+  else outY = dir * fminf(POS_MAX_V, sqrtf(2.0f * aBrake * dist)) * (1.0f - 0.4f * fabsf(err) / HEAD_DRIVE_RAD);
 }
 
 static void controlStep(float dt) {

@@ -140,7 +140,7 @@ Current active defaults in `vision/stereo_tracker.py`:
 | `max_candidates` | `8` | Top-N L/R candidates passed to joint stereo matcher |
 
 - **Processing per image (`detect_candidates`):** `(3, 3)` Gaussian blur → MOG2 (`var_threshold = 32.0`) → guarded `absdiff` → `MORPH_CLOSE (5×5)` → `MORPH_OPEN (3×3)` → `dilate (2)` → contour filtering & scoring:
-  - If `ignore_boxes` (`AsyncPersonMasker`) contains `(cx, cy)` with `±32 px` horizontal / `±12 px` vertical padding: suppressed (`fast_ball` disabled by `person_fast_bypass_px = 999.0`, no `tracked_near` latching inside the padded person box, `max_area = 20000.0`).
+  - If `ignore_boxes` (`AsyncPersonMasker`) contains `(cx, cy)` with `±22 px` horizontal / `±12 px` vertical padding: suppressed (`fast_ball` disabled by `person_fast_bypass_px = 999.0`, no `tracked_near` latching inside the padded person box, `max_area = 20000.0`).
   - If morphological `person_zone` contains `(cx, cy)`: suppressed unless `last_xy` exists within **`80.0 px`**.
   - Score: `1.5 * (1 / (1 + dist/60)) + 0.25 * circ` when tracking `last_xy`; otherwise `0.25 * circ + 0.35 * min(area/2500, 1.0)` (favors real foreground balls over faint floor shadows/noise specks).
 
@@ -164,7 +164,7 @@ Current active defaults in `vision/stereo_tracker.py`:
 2. **Why stationary balls are not detected:**
    - `BlobDetector` intentionally learns static objects into the MOG2 background to reject floor clutter, furniture, and parked items. Furthermore, a held/stationary ball has `v = 0` and cannot yield a parabolic landing target until released into free flight.
 3. **Why in-hand launches trigger slightly after release (~0.10–0.20 s delay after wrist snap):**
-   - While inside `AsyncPersonMasker`'s axis-aligned `person` box (`±32 px` X, `±12 px` Y), motion blobs (hand + ball + sleeves) are suppressed until the ball physically exits the thrower's silhouette; then `ThrowFilter` collects `5` frames (`~0.15 s` at 30 FPS) to confirm `-g` curvature and `>= 0.14 m` 3D displacement.
+   - While inside `AsyncPersonMasker`'s axis-aligned `person` box (`±22 px` X, `±12 px` Y), motion blobs (hand + ball + sleeves) are suppressed until the ball physically exits the thrower's silhouette; then `ThrowFilter` collects `3` frames (`~0.07 s` at 30 FPS) to confirm free-flight motion.
    - **Operational mitigation:** Throw higher **underhand lobs (`~1.0–1.5 s` airtime)** from `2.5–3.0 m` away, and hold/release slightly clear of the torso silhouette so the rising arc exits the `person` box immediately near the start of flight.
 
 ### E. Auxiliary Vision Tools
@@ -188,22 +188,22 @@ Current active defaults in `vision/stereo_tracker.py`:
 | **`FilterConfig`** | `min_area`, `max_area` | `65.0`, `20000.0` px | Aligned with `DetectorConfig` |
 | | `min_height_z` | `0.25` m | Must be airborne |
 | | `max_gap_s`, `max_jump_m` | `0.25` s, `0.85` m | Gap resets track; outlier guard `max_jump_m + max_speed * dt` |
-| | `min_points`, `min_duration_s` | `5`, `0.13` s | Minimum baseline (~5 frames @ 30 FPS) |
+| | `min_points`, `min_duration_s` | `3`, `0.06` s | Minimum baseline (`3` frames @ 30 FPS) |
 | | `min_speed`, `max_speed` | `1.0`, `18.0` m/s | 3D velocity bounds |
 | | `approach_sign`, `min_approach_speed` | `-1`, `0.4` m/s | Must approach toward robot (`-vy >= 0.4 m/s`) |
-| | `max_xy_rms`, `max_z_rms` | `0.14`, `0.12` m | Straight XY & gravity-adjusted Z RMS limits |
-| | `curvature_min_duration_s` | `0.13` s | Unconstrained `Z(t)` quadratic curvature check active at confirmation |
+| | `max_xy_rms`, `max_z_rms` | `0.16`, `0.12` m | Straight XY & gravity-adjusted Z RMS limits |
+| | `curvature_min_duration_s` | `0.08` s | Unconstrained `Z(t)` quadratic curvature check active once `>= 0.08 s` baseline exists |
 | | `reconsider_min_duration_s` | `0.25` s | Longer-baseline curvature check (ignored once `ACTIVE` to avoid mid-flight aborts) |
 | | `curvature_tol` | `6.0` m/s² | `|2*polyfit(t,z,2)[0] + g| <= 6.0` (rejects `acc ≈ 0` wall/arm flutter) |
 | **`PredictorConfig`** | `g`, `target_z` | `9.81` m/s², `0.24` m | Descending crossing of measured `24 cm` basket rim height |
-| | `min_points`, `outlier_sigma`, `use_weights` | `4`, `3.0`, `True` | Recency weights `1.0..1.5`, MAD rejection, `NOISE_FLOOR_M = 0.012` |
-| **`EngineConfig`** | `send_sigma_m`, `max_wait_s`, `max_sigma_m` | `0.22` m, `0.20` s, `0.22` m | Fire `<POS>` immediately once confirmed with `sigma <= 0.22` |
+| | `min_points`, `outlier_sigma`, `use_weights` | `3`, `3.0`, `True` | Predict on `>= 3` points, recency weights `1.0..1.5`, MAD rejection, `NOISE_FLOOR_M = 0.012` |
+| **`EngineConfig`** | `send_sigma_m`, `max_wait_s`, `max_sigma_m` | `0.28` m, `0.20` s, `0.28` m | Fire `<POS>` immediately once confirmed with `sigma <= 0.28` |
 | | `min_ttl_s`, `latency_s` | `0.01` s, `0.08` s | `latency_s` overridden by `config/robot.json` (`0.12 s`) |
 | | `min_update_delta_m` | `0.02` m | Suppress redundant target updates `< 2 cm` |
 | | `hold_after_impact_s`, `cooldown_s` | `0.40` s, `0.60` s | Hold under catch, then `<HOME>` + cooldown |
 | | `return_home`, `home_x`, `home_y` | `True`, `0.0`, `1.3` m | `home_y` overridden by `config/robot.json` (`0.69 m`) |
 | | `sign_x`, `sign_y` | `1.0`, `1.0` | Axis signs (camera → robot frame) |
-| | `max_accel`, `max_speed` | `4.8` m/s², `1.15` m/s | Skid-steer reachability (`0.6 * MAX_LIN_DECEL`, `POS_MAX_V`) |
+| | `max_accel`, `max_speed` | `20.0` m/s², `1.20` m/s | Skid-steer reachability (`0.80 * MAX_LIN_DECEL`, `POS_MAX_V`) |
 
 - **Additional `ThrowFilter` checks:**
   - Rejects `detection_confidence < 0.18`, non-monotonic timestamps, unconfirmed sliding window pruned to `max(min_duration_s + 0.08, 0.25) s` (at least `max(min_points, 10)` frames; confirmed tracks up to `80` points) so pre-throw holding frames never poison the parabolic fit at 30 or 60 FPS.
@@ -218,16 +218,16 @@ Current active defaults in `vision/stereo_tracker.py`:
 ## 6. ESP32 Firmware & Wi-Fi UDP Protocol (`skid_steer_locomotion.ino`, `trajectory/esp32_wifi_link.py`)
 
 ### Hardware Pinout & Calibrated Constants
-- **Motor Drivers (`2× BTS7960`, `20 kHz` 10-bit LEDC, `MIN_DUTY=0.22`, `MAX_DUTY=1.0`, `EN` → 3.3V):**
+- **Motor Drivers (`2× BTS7960`, `20 kHz` 10-bit LEDC, `MIN_DUTY=0.26`, `MAX_DUTY=1.0`, `EN` → 3.3V):**
   - `LEFT` (`FL + RL`): `RPWM=32`, `LPWM=33` (ch `2, 3`), `MOTOR_INVERT=false`, `SIDE_TRIM=1.00`.
   - `RIGHT` (`FR + RR`): `RPWM=25`, `LPWM=26` (ch `0, 1`), `MOTOR_INVERT=true`, `SIDE_TRIM=0.98`.
 - **Quadrature Encoders (`ENC_COUNTS_PER_WHEEL_REV = 660.0`, 30:1 gearbox, 11 PPR × 2 edges):**
   - `FL`: `(34, 35)` `invert=false` | `FR`: `(36, 39)` `invert=true` | `RL`: `(16, 17)` `invert=false` | `RR`: `(14, 5)` `invert=true` (`34–39` input-only `INPUT`; others `INPUT_PULLUP`).
 - **Kinematics & Speed/Position Control (`controlTask` pinned to Core 1 @ `200 Hz`, `CONTROL_PERIOD_US=5000`):**
   - `WHEEL_RADIUS_M = 0.0425`, `HALF_TRACK = 0.23` (calibrated for skid-steer scrub vs geometric `0.127`).
-  - Limits: `MAX_WHEEL_MPS = 1.2`, `MAX_LIN_ACCEL = 8.0`, `MAX_LIN_DECEL = 8.0`, `MAX_ANG_ACCEL = 30.0`, `CMD_TIMEOUT_MS = 250`.
+  - Limits: `MAX_WHEEL_MPS = 1.2`, `MAX_LIN_ACCEL = 25.0`, `MAX_LIN_DECEL = 25.0`, `MAX_ANG_ACCEL = 80.0`, `CMD_TIMEOUT_MS = 250`.
   - Side PI: `KP = 0.6`, `KI = 4.0`, `I_LIMIT = 0.5`, `VEL_FILTER_ALPHA = 0.4`.
-  - Position mode: `POS_TOL_M = 0.02`, `LAT_TOL_M = 0.09`, `POS_MAX_V = 1.15 m/s`, `POS_MAX_W = 4.5 rad/s`, `K_HEAD = 6.0`, `HEAD_DRIVE_RAD = 1.05`, `POS_TIMEOUT_MS = 4000`; `<HOME>` sets `posAlignHome=true` (`latTol=0.025`, `closeR=0.05`) and rotates back to `odoTh = 0` (`|thErr| > 0.08`) once arrived at `(0, 0)`.
+  - Position mode: `POS_TOL_M = 0.02`, `LAT_TOL_M = 0.11`, `POS_MAX_V = 1.20 m/s`, `POS_MAX_W = 5.0 rad/s`, `K_HEAD = 6.0`, `HEAD_DRIVE_RAD = 1.05`, `POS_TIMEOUT_MS = 4000`; `<HOME>` sets `posAlignHome=true` (`latTol=0.025`, `closeR=0.05`) and rotates back to `odoTh = 0` (`|thErr| > 0.08`) once arrived at `(0, 0)`.
   - **Skid-steer physical constraint:** Cannot strafe sideways; turning 90° and driving `0.5 m` takes `~1.3–1.5 s`, so catchable throws need `~1.0–1.5 s` airtime (high lobs) or trajectories near the robot's driving axis.
 - **Basket & Bin Subsystem (Module 3):**
   - **Physical basket opening:** **`29 cm` length × `18 cm` width**, **measured rim height `24 cm` (`PredictorConfig.target_z = 0.24 m`)**. Note `±9 cm` lateral tolerance makes `target_z` and `rig.json` accuracy critical.

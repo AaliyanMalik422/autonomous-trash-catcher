@@ -148,10 +148,10 @@ class BlobDetector:
             _, diff_mask = cv2.threshold(diff, c.frame_diff_thresh, 255, cv2.THRESH_BINARY)
             # Short 4-frame motion gate kills slow auto-exposure drift on static walls/furniture
             # without altering the current-frame blob centroid.
-            gate = diff_mask.copy()
-            for pg in self._gray_hist[:-1]:
-                _, dm = cv2.threshold(cv2.absdiff(gray, pg), c.frame_diff_thresh, 255, cv2.THRESH_BINARY)
-                gate = cv2.bitwise_or(gate, dm)
+            gate = diff_mask
+            if len(self._gray_hist) > 1:
+                _, dm = cv2.threshold(cv2.absdiff(gray, self._gray_hist[0]), c.frame_diff_thresh, 255, cv2.THRESH_BINARY)
+                gate = cv2.bitwise_or(diff_mask, dm)
             # Guard against global exposure/auto-gain jumps lighting up the entire frame.
             if np.count_nonzero(gate) < 0.15 * gate.size:
                 motion_gate = gate
@@ -194,7 +194,7 @@ class BlobDetector:
             cx, cy = m["m10"] / m["m00"], m["m01"] / m["m00"]
             raw_xy.append((cx, cy))
             if ignore_boxes:
-                in_person = any(x1 - 32 <= cx <= x2 + 32 and y1 - 12 <= cy <= y2 + 12
+                in_person = any(x1 - 22 <= cx <= x2 + 22 and y1 - 12 <= cy <= y2 + 12
                                 for x1, y1, x2, y2 in ignore_boxes)
                 if in_person:
                     # A thrown ball moves >= person_fast_bypass_px/frame across the torso;
