@@ -28,22 +28,23 @@ class FilterConfig:
     min_height_z: float = 0.25     # m, must be airborne
     max_gap_s: float = 0.25        # no valid detection for this long -> drop track
     max_jump_m: float = 0.85       # per-frame jump beyond this -> outlier point
-    min_points: int = 3            # points before a throw can be confirmed (~0.07 s at 30 fps)
+    min_points: int = 6            # enough samples to distinguish curvature from stereo jitter
     min_speed: float = 0.5         # m/s total speed (a vertical lob / slow tissue is slow near its apex)
     max_speed: float = 18.0        # m/s total speed
     approach_sign: int = -1        # -1: Y decreases toward the robot/cameras
-    require_approach: bool = False # True = old behaviour: only accept throws moving toward the cameras.
-                                   # False = ALSO accept vertical / sideways / away throws, but only after
-                                   # a longer, stricter gravity check (below): without a clear approach
-                                   # direction, a walker at constant height looks just like a sideways throw
-                                   # until the vertical curve is visible.
-    free_min_duration_s: float = 0.35   # baseline needed to confirm a non-approaching throw
+    require_approach: bool = False # optional direction restriction; every track still needs gravity evidence
+    free_min_duration_s: float = 0.16   # earliest fit; noisy tracks collect more evidence automatically
     free_min_gravity_frac: float = 0.5  # fitted vertical accel must be at least this fraction of g
     min_approach_speed: float = 0.4  # m/s along Y toward robot (used only if require_approach)
     max_z_rms: float = 0.12        # m, rms of gravity-constrained vertical fit
     max_xy_rms: float = 0.16       # m, rms of linear horizontal fit (tolerates early stereo jitter)
-    min_duration_s: float = 0.06   # track must span at least this long (3 frames @ 30 fps)
-    curvature_min_duration_s: float = 0.08  # enforce -g curvature check once >= 0.08 s baseline exists
+    min_duration_s: float = 0.16   # six samples span 0.167 s at 30 fps; no three-point bypass
+    curvature_min_duration_s: float = 0.16
+    confirmation_span_s: float = 0.03  # require a second consistent observation before movement
+    gravity_evidence_sigmas: float = 2.5  # acceleration must be measurably downward
+    jerk_evidence_sigmas: float = 2.5     # reject measurable changes in acceleration (e.g. hand waves)
+    min_vertical_excursion_m: float = 0.08  # fitted rise/fall, not noisy path length or endpoint distance
+    max_ballistic_rms_m: float = 0.04
     reconsider_min_duration_s: float = 0.25  # re-check curvature on longer baseline
     curvature_tol: float = 6.0     # m/s^2 allowed deviation from -g (rejects acc~0 wall/arm motion)
     curvature_sigmas: float = 0.0  # >0 widens the tolerance to this many standard errors of the fit.
@@ -75,6 +76,7 @@ class EngineConfig:
     max_sigma_m: float = 0.28      # never emit/refine target commands when 1-sigma error exceeds this
     min_ttl_s: float = 0.01        # too late for skid-steer robot to react below this
     latency_s: float = 0.08        # camera+USB+processing+serial latency to subtract
+    processingBudgetS: float = 0.03  # already included by latency_test; only excess processing is extra
     min_update_delta_m: float = 0.02   # don't resend if target moved less than this
     hold_after_impact_s: float = 0.55  # stay put this long after predicted impact (drag makes tissue land ~0.2 s later than the gravity-only estimate)
     cooldown_s: float = 0.60

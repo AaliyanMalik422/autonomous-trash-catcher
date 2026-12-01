@@ -105,6 +105,7 @@ if __name__ == "__main__":
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     print(f"fps={a.fps} noise={a.noise*100:.1f} cm n={a.n}")
+    print("Prediction-only check: target accuracy and simulated lead are not physical catches.")
     print(f"{'throw':<16}{'reacts':>8}{'target<12cm':>13}{'median err':>12}{'lead time':>11}")
     for k, (s, g, e, l) in run(a.n, a.fps, a.noise, a.seed).items():
         print(f"{k:<16}{s*100:7.0f}%{g*100:12.0f}%{e*100:10.1f}cm{l:9.2f}s")

@@ -2,6 +2,61 @@
 
 > **Maintenance Rule:** Update this file whenever hardware specs, camera bring-up, calibration files, detector/filter/predictor/engine parameters, firmware constants, or verified test status change. Do not omit empirically observed constraints or failure modes.
 
+## December 1, 2026 — Current interception implementation
+
+**Use [EXHIBITION.md](EXHIBITION.md) for the current deployment, protocol, parameters
+and verification boundaries.** The dated bring-up narrative below is retained as
+historical evidence; older timing/tolerance claims are superseded by this section.
+
+- Operator reports: nearby paper balls; normal launch is `python3 main.py --live
+  --log-throws --show`; manual driving is decent; basket remains 29 x 18 cm at a
+  24 cm rim. Most misses stop short; others arrive late and drive over the ball.
+- Reviewed `live_stereo.mp4` (2,597 frames, nominal 30 FPS). The clearest early
+  throw has a ball candidate by frame 394, first subtle robot movement around
+  411–412, and rim-height passage around 414–416. Video nominal time is not a
+  measured wall-clock latency. No calibration NPZ/model was present in Git or ZIP.
+- Capture now consumes each left/right source sequence once. Guarded motion
+  alignment can span 100 ms after a skipped frame, only with <=20 ms skew,
+  bounded displacement and recent tracking. Person-mask expiry includes inference
+  time. Preview uses the actual rectified detector images and redraws at 15 Hz.
+- Frame differences now act only as a motion gate; OR-ing them into foreground
+  had recreated previous ball positions and biased centroids. The exact default-seed
+  synthetic image scenario improves from 10.7 cm median 3D error to 0.24 cm after
+  removing these ghosts. Its old emitted target was 24.1 cm wrong. The synthetic
+  image CLI demo uses a fully visible arc rather than a random lob leaving the FOV.
+- Throw confirmation uses six points, a >=0.16 s baseline, statistically downward
+  acceleration, >=8 cm fitted vertical excursion, curvature/jerk consistency and
+  another 0.03 s of consistent evidence. All directions use that evidence gate.
+  Prediction receives the accepted recent inlier window. Clean vertical synthetic
+  confirmation improves 0.50 -> 0.20 s at 30 FPS; the old three-point approaching
+  shortcut was removed because it could trigger without free-flight evidence.
+- New live transport: `<CATCH,id,x,y,remainingMs>` (0..4000 ms), scoped
+  `<HOME,id>` / `<STOP,id>`, `<CAPS,CATCH1>` on PING, and optional heading appended
+  to ODO. IDs close on expiry/cancellation; retries cannot renew the deadline,
+  old scoped terminal packets cannot cancel newer catches, and a zero-lifetime
+  CATCH closes even an unseen ID. Native manual commands remain available.
+- CATCH arrival is inside an interior basket rectangle (+/-5 cm lateral,
+  +/-10 cm longitudinal), leaving 4 / 4.5 cm edge margins. For <=10 cm radial
+  offsets the controller can rotate under the target. POS/HOME require a true
+  2 cm distance; the old 11 cm lateral false-arrival condition is removed.
+  Motor limits, pins, wheel geometry and encoder calibration were not raised.
+- Live delivery rejects clipped/expired/physically impossible targets using fresh
+  position and heading. Reachability is an optimistic lower bound, not a hardware
+  ETA guarantee. CATCH retries at 40 ms until acknowledgment, then 100 ms; its
+  remaining lifetime decreases. Re-arming requires fresh home pose and rest.
+- Decision time includes actual processing age. The legacy camera-to-decision
+  `latency_s` includes the helper's default 30 ms processing budget, so only that
+  bounded portion is credited once; additional processing still consumes time.
+- CSV logging occurs after the interception, video encoding uses a bounded
+  latest-pair worker, and `--log-throws` also creates `logs/live_events.jsonl`.
+- Full sketch compile passed: Arduino CLI 1.6.0, Espressif core 3.3.13,
+  `esp32:esp32:esp32`. Build size 994,402 bytes; global data 48,652 bytes. The only
+  warning was the existing disabled-ultrasonic `readCm` function being unused.
+  Shared C++ controller/parser/deadline code passes 86 native checks.
+- No physical post-update catch test was possible. Fixed-gravity prediction still
+  limits floating tissue/irregular drag; synthetic target accuracy is not a catch
+  rate. The legacy holonomic `trajectory.sim` is explicitly labelled accordingly.
+
 ---
 
 ## 1. Project Scope, Workspace & Runtime Environment

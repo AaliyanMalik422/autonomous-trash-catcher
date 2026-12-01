@@ -1,4 +1,4 @@
-"""Vertical / sideways / away / light (drag-affected) throws must be caught; walkers must not."""
+"""Landing-coordinate accuracy only; these tests do not measure physical catches."""
 import cv2
 import numpy as np
 import pytest
@@ -27,7 +27,7 @@ def _final_target(pk):
 
 @pytest.mark.parametrize("kind", ["vertical", "sideways", "away", "tissue_vertical"])
 @pytest.mark.parametrize("fps", [30, 60])
-def test_non_approaching_throws_are_caught(kind, fps):
+def test_non_approaching_throws_have_accurate_targets(kind, fps):
     rng = np.random.default_rng(100)
     hits = n = 0
     for _ in range(40):
@@ -38,7 +38,7 @@ def test_non_approaching_throws_are_caught(kind, fps):
         c = _final_target(pk)
         if c is not None and np.hypot(c.x + HOME[0] - land[0], c.y + HOME[1] - land[1]) < 0.12:
             hits += 1
-    assert hits / n >= 0.80, f"{kind}@{fps}fps: only {hits}/{n} caught"
+    assert hits / n >= 0.80, f"{kind}@{fps}fps: only {hits}/{n} targets within 12cm"
 
 
 def test_require_approach_restores_old_behaviour():

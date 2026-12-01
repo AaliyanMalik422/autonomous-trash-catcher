@@ -181,8 +181,8 @@ class BlobDetector:
             # Guard against global exposure/auto-gain jumps lighting up the entire frame.
             if np.count_nonzero(gate) < 0.15 * gate.size:
                 motion_gate = gate
-            if np.count_nonzero(diff_mask) < 0.15 * diff_mask.size:
-                mask = cv2.bitwise_or(mask, diff_mask)
+            # absdiff also contains the object's previous position. Keep it only as a gate;
+            # adding those pixels to foreground makes proximity tracking follow a ghost.
         self._prev_gray = gray
 
         # Close first to bridge fragmented motion-blurred streaks, then open to drop isolated specks.
@@ -299,19 +299,23 @@ class AsyncPersonMasker:
                 continue
             last_run = time.monotonic()
             res = self.model.predict(
-                list(pair), imgsz=self.imgsz, conf=self.conf,
+                [pair[0], pair[1]], imgsz=self.imgsz, conf=self.conf,
                 classes=[0], device=self.device, verbose=False,
             )
             bl = [tuple(map(int, b.xyxy[0].tolist())) for b in (res[0].boxes or [])]
             br = [tuple(map(int, b.xyxy[0].tolist())) for b in (res[1].boxes or [])]
             with self._lock:
-                self._boxes = (bl, br)
-                self._boxes_t = time.monotonic()
+                # Inference time is part of mask age; an old result is not fresh on arrival.
+                self._boxes_t = pair[2]
+                self._boxes = (bl, br) if time.monotonic() - self._boxes_t <= self.ttl_s else ([], [])
 
     def update_and_get(self, left, right):
+        submittedAt = time.monotonic()
         with self._lock:
-            self._pending = (left, right)
-            boxes = self._boxes if (time.monotonic() - self._boxes_t) <= self.ttl_s else ([], [])
+            self._pending = (left, right, submittedAt)
+            if submittedAt - self._boxes_t > self.ttl_s:
+                self._boxes = ([], [])
+            boxes = self._boxes
         self._event.set()
         return boxes
 
@@ -343,6 +347,7 @@ class StereoTracker:
         self.rig = rig or RigGeometry()
         self.cfg = det_cfg or DetectorConfig()
         self.detector_backend = detector_backend
+        self.preview_frames = None
         self.person_masker = person_masker
         if self.person_masker is None and person_mask and detector_backend == "blob":
             if os.path.exists(person_model):
@@ -405,7 +410,7 @@ class StereoTracker:
             return None
         return xc, yc, zc
 
-    def _align(self, key, t_cam, u, v, t_ref, max_dt=0.05):
+    def _align(self, key, t_cam, u, v, t_ref, max_dt=0.10):
         """Move a detection from its own capture time to t_ref using that camera's own motion.
 
         Two phones are never exactly in sync. A ball moving sideways at 1.5 m/s with the
@@ -419,6 +424,12 @@ class StereoTracker:
         dt = t_cam - prev[0]
         if not (1e-4 < dt <= max_dt):
             return u, v
+        if dt > 0.05:
+            # One skipped frame must not disable stereo timing correction for an intact track.
+            lastXY = self._last_l if key == "L" else self._last_r
+            if (lastXY is None or self._miss_count > 2 or abs(t_ref - t_cam) > 0.02
+                    or np.hypot(u - lastXY[0], v - lastXY[1]) > 80.0):
+                return u, v
         k = (t_ref - t_cam) / dt
         return u + (u - prev[1]) * k, v + (v - prev[2]) * k
 
@@ -478,6 +489,7 @@ class StereoTracker:
             left = cv2.resize(left, dsize, interpolation=cv2.INTER_AREA)
             right = cv2.resize(right, dsize, interpolation=cv2.INTER_AREA)
         left, right = self.calib.rectify(left, right)
+        self.preview_frames = (left, right)
         confidence, object_class = 1.0, "unknown"
         n_l = n_r = 0
         if self.detector_backend == "yoloe":

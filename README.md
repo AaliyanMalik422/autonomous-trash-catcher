@@ -4,6 +4,11 @@ An end-to-end stereo-vision and embedded robotics system that tracks thrown ligh
 
 > For a deep dive into calibrated parameters, tuning history, and engineering notes, see [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
+> **December 1 interception fix:** follow [EXHIBITION.md](EXHIBITION.md) to update
+> both Python and the ESP32 sketch. Live mode requires the new `CATCH1` firmware.
+> Software tests and the ESP32 build pass; physical catching after this update
+> still needs verification on the robot.
+
 ---
 
 ## System Architecture
@@ -15,7 +20,7 @@ PHONE CAMERA 2 ─┘   /dev/video10, /dev/video11      ├─ AsyncPersonMasker
                                                     ├─ Stereo triangulation & async alignment
                                                     └─ ThrowFilter + gravity-constrained Predictor
                                                             │
-                                                            │ <POS,x,y> / <HOME> / <ZERO>
+                                                            │ <CATCH,id,x,y,ms> / <HOME,id> / <ZERO>
                                                             │ Wi-Fi UDP (192.168.4.1:4210)
                                                             ▼
                                                    ESP32 SKID-STEER ROBOT
@@ -25,8 +30,8 @@ PHONE CAMERA 2 ─┘   /dev/video10, /dev/video11      ├─ AsyncPersonMasker
 ```
 
 Two completely separate physical links keep latency predictable:
-- **USB (`scrcpy` → `v4l2loopback`)** streams two synchronized `640×480 @ 30 FPS` camera feeds to `/dev/video10` and `/dev/video11`.
-- **Wi-Fi AP (`Trashy`, `192.168.4.1:4210`)** carries low-latency UDP position commands and `50 ms` odometry telemetry (`<ODO,x,y,vx,vy>`).
+- **USB (`scrcpy` → `v4l2loopback`)** streams two timestamp-paired `640×480 @ 30 FPS` camera feeds to `/dev/video10` and `/dev/video11`.
+- **Wi-Fi AP (`Trashy`, `192.168.4.1:4210`)** carries deadline-aware UDP targets and `50 ms` odometry telemetry (`<ODO,x,y,vx,vy,theta>`).
 
 ---
 
@@ -41,7 +46,7 @@ Two completely separate physical links keep latency predictable:
 | `esp32_wifi_link.py` | Safe connectivity check (`PING` only by default, `--move-test` for explicit `30 cm` floor test) |
 | `vision/` | Capture & clock smoothing (`cameras.py`), person-masked stereo blob tracker (`stereo_tracker.py`), checkerboard calibration (`calibrate_stereo.py`), time-sync (`sync_tool.py`), latency measurement (`latency_test.py`), diagnostics (`phones_check.py`, `list_cameras.py`, `preview.py`) |
 | `trajectory/` | Free-flight throw confirmation (`throw_filter.py`), weighted gravity-constrained predictor (`trajectory_predictor.py`), interception state machine (`pipeline.py`), landing correction (`calibration.py`), UDP link (`esp32_wifi_link.py`), shared config (`config.py`, `robot_config.py`) |
-| `tests/` | Automated unit and end-to-end async vision/trajectory/pipeline tests (`58` tests) |
+| `tests/` | Python vision/trajectory/delivery regressions plus native C++ tests of the shared firmware controller and deadline protocol |
 
 ---
 
@@ -51,17 +56,17 @@ Two completely separate physical links keep latency predictable:
 - **Dual-camera capture & sync (`vision/cameras.py`):** Per-camera capture threads with `ClockSmoother` median-slope timestamp denoising, `right_offset_ms` compensation, and sub-frame motion extrapolation (`StereoTracker._align`).
 - **Person-masked blob tracking (`vision/stereo_tracker.py`):**
   - Default live detector (`--detector blob`) uses MOG2 background subtraction + guarded 4-frame `absdiff` gating, morphology, and epipolar stereo matching at `30 FPS`.
-  - Asynchronous `AsyncPersonMasker` (`yolov8n.pt` @ ~7 Hz on CPU) suppresses the thrower's body and outstretched sleeves (`±32 px` X / `±12 px` Y padding) so the tracker locks onto the released object instead of the throwing arm.
+  - Asynchronous `AsyncPersonMasker` (`yolov8n.pt` @ ~7 Hz on CPU) suppresses the thrower's body and outstretched sleeves (`±22 px` X / `±12 px` Y padding). Cache age includes inference time.
 - **Free-flight filtering & prediction (`trajectory/`):**
-  - `ThrowFilter` confirms throws over `>= 5` points / `>= 0.13 s` using linear `X/Y` RMS, gravity-constrained `Z(t)` RMS, approaching `-vy`, minimum 3D displacement, and `-g` quadratic curvature checks.
+  - `ThrowFilter` accepts all directions after at least six points / 0.16 s, statistically downward acceleration, fitted vertical excursion and a consistent follow-up observation. Clean 30 FPS tracks can confirm at 0.20 s; noisy tracks need more evidence. Prediction uses the same accepted observation window.
   - `TrajectoryPredictor` solves gravity-constrained least squares with recency weighting and MAD outlier rejection to predict landing `(x, y)` at basket rim height (`target_z = 0.24 m`) and 1-sigma uncertainty (`sigma`).
-  - `TrajectoryEngine` fires `<POS,x,y>` once `sigma <= 0.22 m` and `ttl_eff >= 0.01 s`, refines targets mid-flight (`>= 2 cm` delta), holds past impact, and issues `<HOME>` followed by cooldown.
+  - `TrajectoryEngine` produces predictions with `sigma <= 0.28 m`, refines targets mid-flight and retains an absolute interception deadline. `LiveController` rejects expired/clipped/physically impossible moves using fresh robot pose and sends `<CATCH,id,x,y,ms>`. The robot stops pursuit at the deadline, holds, then returns home. A new throw waits for actual home position and heading.
 
 ### Module 2 — Skid-Steer Locomotion & Interception (ESP32)
-- **Hardware:** 4-wheel skid-steer chassis driven by two `BTS7960` H-bridges (`20 kHz` 10-bit PWM, `MIN_DUTY = 0.22`) and four quadrature encoders (`660` counts/wheel rev).
+- **Hardware:** 4-wheel skid-steer chassis driven by two `BTS7960` H-bridges (`20 kHz` 10-bit PWM, `MIN_DUTY = 0.26`) and four quadrature encoders (`660` counts/wheel rev).
 - **Control & UDP Protocol (`192.168.4.1:4210`):**
-  - Commands: `<PING>`, `<ZERO>`, `<POS,x,y>`, `<HOME>`, `<STOP>`, `<VEL,vx,vy,w>`, `<DUMP>`, `<FILL>`, `<AUTO,0|1>`, `<TILT,deg>`, `<GATE,0|1>`.
-  - `<POS,x,y>` curves toward targets while driving (`HEAD_DRIVE_RAD = 1.05 rad`, `POS_MAX_V = 1.15 m/s`, `POS_MAX_W = 4.5 rad/s`).
+  - Commands: `<PING>`, `<ZERO>`, `<CATCH,id,x,y,remainingMs>`, `<POS,x,y>`, `<HOME,id>`, `<STOP,id>`, legacy manual `<HOME>` / `<STOP>`, `<VEL,vx,vy,w>`, and the existing bin commands.
+  - Targets curve while driving (`HEAD_DRIVE_RAD = 1.05 rad`, `POS_MAX_V = 1.20 m/s`, `POS_MAX_W = 5.0 rad/s`). CATCH fits the landing within the interior basket region (+/-5 cm sideways, +/-10 cm lengthwise), rotating in place for very close lateral targets. Ordinary POS/HOME retain 2 cm positioning.
   - `<HOME>` returns to `(0, 0)` with tighter lateral tolerance (`0.025 m`) and rotates back to `odoTh = 0` (`+Y` forward) ready for the next throw.
   - Web dashboard at `http://192.168.4.1` (manual drive pad + live wheel telemetry) and `/bin` (tilt/gate servo controls).
 
@@ -95,6 +100,9 @@ arduino-cli compile --fqbn esp32:esp32:esp32 skid_steer_locomotion
 arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 skid_steer_locomotion
 ```
 
+Build verified with core 3.3.13. Keep both `.hpp` files beside the sketch; upload
+the whole sketch folder. Live startup verifies `CATCH1` support before enabling targets.
+
 ---
 
 ## Quick Start (Live Operation)
@@ -112,9 +120,11 @@ arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 skid_steer_locomotio
    *(Add `--move-test` only with clear floor space to run a `30 cm` forward-and-return odometry test.)*
 4. **Run live autonomous catching:**
    ```bash
-   python3 main.py --live --log-throws --show --record
+   python3 main.py --live --log-throws --show
    ```
-   Keep the throwing zone empty for ~2 seconds during MOG2 background warmup. Use high underhand arcs aimed near the centerline (`X ≈ 0`) so the ball has `0.5–1.0 s` of airtime for interception.
+   Keep the throwing zone empty during background warmup and wait for `ready`.
+   Use compact paper balls and nearby throws with enough flight time for the needed
+   turning/travel. Optional `--record` now writes video in a background worker.
 
 ---
 
@@ -175,6 +185,6 @@ python3 main.py --replay logs/throw_0037.json
 
 ## Project Status
 
-- **Module 1 (Stereo Vision & Trajectory Prediction):** Complete and validated end to end (`58` passing tests, real-time `30 FPS` dual phone capture, padded person masking, sub-5 cm landing predictions on live throws).
-- **Module 2 (Skid-Steer Locomotion & Interception):** Complete and validated on hardware (`Trashy` Wi-Fi UDP protocol, closed-loop PI encoder velocity control, curve-and-drive `<POS>` interception, `<HOME>` return + heading realignment).
+- **Module 1 (Stereo Vision & Trajectory Prediction):** Automated vision, confirmation and prediction tests pass. The December 1 fixes have not been replayed with the physical rig's untracked calibration or validated as a real catch rate.
+- **Module 2 (Skid-Steer Locomotion & Interception):** Existing hardware drives successfully according to the operator. New CATCH positioning/deadline code passes native controller tests and a full ESP32 compile; reflash and physical validation remain necessary.
 - **Module 3 (Bin Dumping & Sensors):** Basic dumping implemented and verified at a functional level in hardware and code (tilt/gate servos mounted on dedicated 5 V power, `<DUMP>` UDP + `/bin` web UI); ultrasonic fill/rear sensors (`USE_BIN_SENSORS = 0`) omitted in hardware.

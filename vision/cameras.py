@@ -193,6 +193,7 @@ class StereoCameras:
         self.R = _Source(right, width, height, fps, fourcc, caps[1])
         self.skew_log = collections.deque(maxlen=200)
         self.last_times = (0.0, 0.0)   # (left, right+offset) capture times of the last pair returned
+        self._lastPairSeqs = (0, 0)
 
     def read(self, last_seq: int = -1, timeout: float = 1.0):
         """Newest synchronized pair: (t, left, right, key) or None.
@@ -205,6 +206,9 @@ class StereoCameras:
         end = time.monotonic() + timeout
         while time.monotonic() < end:
             lh, rh = self.L.snapshot(), self.R.snapshot()
+            # Each image contributes once; reusing one eye corrupts motion estimates.
+            lh = [item for item in lh if item[2] > self._lastPairSeqs[0]]
+            rh = [item for item in rh if item[2] > self._lastPairSeqs[1]]
             if lh and rh:
                 tl, tr = lh[-1][0], rh[-1][0] + off
                 pair = None
@@ -221,6 +225,7 @@ class StereoCameras:
                     if key != last_seq:
                         self.skew_log.append(pair[5])
                         self.last_times = pair[6]
+                        self._lastPairSeqs = (pair[3], pair[4])
                         return pair[0], pair[1], pair[2], key
             time.sleep(0.001)
         return None

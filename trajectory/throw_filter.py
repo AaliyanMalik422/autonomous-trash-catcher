@@ -2,9 +2,9 @@
 
 A track is confirmed as a throw only when, after >= min_points valid detections:
   * blob size and height are plausible (not a person, not on the floor),
-  * the motion is approaching the robot and within a plausible speed range,
+  * the motion is within a plausible speed range,
   * X/Y are well described by straight lines and Z by a *gravity-constrained*
-    parabola (free flight) -- walkers, waving hands and bouncing things fail this.
+    parabola, with measurable downward acceleration and consistent new evidence.
 """
 from typing import List, Optional, Tuple
 
@@ -23,7 +23,10 @@ class ThrowFilter:
         self.last_reason = ""
         self._last_t: Optional[float] = None
         self._confirmed = False
-        self._strict_track = False     # True if confirmed via the slow (non-approaching) path
+        self._strict_track = False
+        self._candidateSince = None
+        self._candidateLast = None
+        self._acceptedWindow = []
 
     # ----------------------------------------------------------------- helpers
     def reset(self):
@@ -31,6 +34,9 @@ class ThrowFilter:
         self._last_t = None
         self._confirmed = False
         self._strict_track = False
+        self._candidateSince = None
+        self._candidateLast = None
+        self._acceptedWindow = []
         self.last_reason = "reset"
 
     def _in_zone(self, p) -> bool:
@@ -43,9 +49,7 @@ class ThrowFilter:
 
     def _check_gap(self, t):
         if self._last_t is not None and t - self._last_t > self.cfg.max_gap_s:
-            self.trajectory_buffer = []
-            self._last_t = None
-            self._confirmed = False
+            self.reset()
 
     # -------------------------------------------------------------- main entry
     def process_frame(self, pkt: dict) -> Tuple[bool, list]:
@@ -88,15 +92,16 @@ class ThrowFilter:
             # non-throws such as a hand wave that initially looked like a parabola)
             if self._curvature_bad(buf):
                 self._confirmed = False
+                self._candidateSince = None
+                self._candidateLast = None
                 return self._reject("reconsidered: not free fall")
             self.last_reason = "throw"
             return True, buf
 
         # Keep only a fresh sliding window while unconfirmed so pre-throw arm/holding frames
         # do not poison the free-fall fit once the ball actually leaves the hand.
-        unconf_window_s = max(c.min_duration_s + 0.08, 0.25,
-                              0.0 if c.require_approach else c.free_min_duration_s + 0.1)
-        while len(buf) > max(c.min_points, 10 if c.require_approach else 16) and (buf[-1]["timestamp"] - buf[1]["timestamp"]) >= unconf_window_s:
+        unconf_window_s = max(self._CONFIRM_WINDOW_S, c.min_duration_s, c.free_min_duration_s)
+        while len(buf) > c.min_points and (buf[-1]["timestamp"] - buf[1]["timestamp"]) >= unconf_window_s:
             del buf[0]
         if len(buf) < c.min_points:
             return self._reject(f"collecting ({len(buf)}/{c.min_points})")
@@ -147,45 +152,77 @@ class ThrowFilter:
         return dev > hi or dev < -lo
 
     def _validate(self, buf):
-        """Confirm a free-flight track.
-
-        Fast path: the original rule (approaching the cameras, ~0.1-0.25 s of data).
-        Slow path (only if require_approach is False): vertical / sideways / away throws need a
-        longer baseline and a stricter gravity check, because they cannot be told apart from a
-        walker or waving hand by direction alone.
-        """
+        """Confirm in any direction as soon as the measured curvature is reliable."""
         c = self.cfg
         t_end = buf[-1]["timestamp"]
-        recent = [p for p in buf if t_end - p["timestamp"] <= self._FAST_WINDOW_S]
-        reason = None
-        if len(recent) >= c.min_points:
-            reason = self._check(recent, strict=False)
-            if reason is None:
-                return self._confirm(strict=False)
-        if c.require_approach:
-            return self._reject(reason or "collecting")
-        reason2 = self._check(buf, strict=True)
-        if reason2 is None:
-            return self._confirm(strict=True)
-        return self._reject(reason2 if reason is None else reason)
+        window = max(self._CONFIRM_WINDOW_S, c.min_duration_s, c.free_min_duration_s)
+        recent = [p for p in buf if t_end - p["timestamp"] <= window + 1e-6]
+        reason = self._check(recent, strict=True)
+        if reason is not None:
+            self._candidateSince = None
+            self._candidateLast = None
+            return self._reject(reason)
+        if self._candidateLast is None or t_end - self._candidateLast > 0.10:
+            self._candidateSince = t_end
+        self._candidateLast = t_end
+        if t_end - self._candidateSince + 1e-6 < c.confirmation_span_s:
+            return self._reject("confirming free flight")
+        return self._confirm(self._acceptedWindow)
 
-    _FAST_WINDOW_S = 0.25
+    _CONFIRM_WINDOW_S = 0.35
 
-    def _confirm(self, strict: bool):
+    def _confirm(self, buf):
         self._confirmed = True
-        self._strict_track = strict
+        self._strict_track = True
+        # Prediction must use the same window and inliers that passed validation.
+        self.trajectory_buffer = list(buf)
         self.last_reason = "throw"
         return True, self.trajectory_buffer
+
+    def _verticalEvidence(self, t, z):
+        """A short parabola needs uncertainty and changing-acceleration checks."""
+        c = self.cfg
+        coef, cov = np.polyfit(t, z, 2, cov="unscaled")
+        fitted = np.polyval(coef, t)
+        residual = z - fitted
+        variance = max(float(np.sum(residual ** 2) / max(len(t) - 3, 1)), 0.012 ** 2)
+        accel = 2.0 * coef[0]
+        accelError = 2.0 * float(np.sqrt(variance * cov[0, 0]))
+        if accel + c.gravity_evidence_sigmas * accelError >= 0:
+            return "collecting gravity evidence"
+        if self._accel_bad(t, z, strict=True):
+            return f"vertical accel {accel:.1f} != -g"
+        if float(np.sqrt(np.mean(residual ** 2))) > c.max_ballistic_rms_m:
+            return "inconsistent vertical motion"
+
+        # A waving hand can briefly have acceleration near -g, but that acceleration changes.
+        cubic, cubicCov = np.polyfit(t, z, 3, cov="unscaled")
+        cubicResidual = z - np.polyval(cubic, t)
+        cubicVariance = max(float(np.sum(cubicResidual ** 2) / max(len(t) - 4, 1)), 0.012 ** 2)
+        jerkError = 6.0 * float(np.sqrt(cubicVariance * cubicCov[0, 0]))
+        if abs(6.0 * cubic[0]) > c.jerk_evidence_sigmas * jerkError:
+            return "changing vertical acceleration"
+
+        # Include the fitted apex: a lob can return to its starting height without being stationary.
+        low, high = float(np.min(fitted)), float(np.max(fitted))
+        apexTime = -coef[1] / (2.0 * coef[0])
+        if t[0] <= apexTime <= t[-1]:
+            high = max(high, float(np.polyval(coef, apexTime)))
+        if high - low < c.min_vertical_excursion_m:
+            return "insufficient vertical motion"
+        return None
 
     def _check(self, buf, strict: bool):
         """Return None if `buf` is a valid free-flight track, else the rejection reason.
 
         Tolerates a few bad points (e.g. a mismatched stereo pair): the worst points are dropped
         one at a time (up to ~20 %) before judging.
-        strict=True is the slow path for tracks that are not clearly approaching the cameras.
+        Every direction uses the same evidence; require_approach is an optional extra gate.
         """
         c = self.cfg
         g = self.g
+        if len(buf) < max(c.min_points, 6):
+            return f"collecting ({len(buf)}/{max(c.min_points, 6)})"
         t_all = np.array([p["timestamp"] for p in buf])
         t_all = t_all - t_all[-1]
         x_all = np.array([p["X"] for p in buf])
@@ -213,7 +250,7 @@ class ThrowFilter:
             z_rms = float(np.sqrt(np.mean(rz[keep] ** 2)))
             if xy_rms <= c.max_xy_rms and z_rms <= c.max_z_rms:
                 break
-            if dropped >= max_drop or keep.sum() - 1 < c.min_points:
+            if dropped >= max_drop or keep.sum() - 1 < max(c.min_points, 6):
                 if xy_rms > c.max_xy_rms:
                     return f"not straight horizontally ({xy_rms:.3f})"
                 return f"not free flight ({z_rms:.3f})"
@@ -224,24 +261,22 @@ class ThrowFilter:
             dropped += 1
 
         vx, vy, vz = cx[1], cy[1], cz[1]
-        speed = float(np.sqrt(vx * vx + vy * vy + vz * vz))
+        # Near the apex, the instantaneous vertical speed can be zero for a real throw.
+        vzStart = vz - g * t[0]
+        speed = float(np.sqrt(vx * vx + vy * vy + max(vz * vz, vzStart * vzStart)))
         if not (c.min_speed <= speed <= c.max_speed):
             return f"speed {speed:.2f}"
-        if not strict and c.approach_sign * vy < c.min_approach_speed:
+        if c.require_approach and c.approach_sign * vy < c.min_approach_speed:
             return "not approaching"
 
-        # Free-fall curvature: the vertical acceleration of the track must look like gravity
-        # (hand waves, stationary flickering blobs, or walkers with acc~0 fail this).
         t = t_all[keep]
         dt_span = float(t[-1] - t[0])
-        xk, yk, zk = x_all[keep], y_all[keep], z_all[keep]
-        net_disp = float(np.sqrt((xk[-1] - xk[0]) ** 2 + (yk[-1] - yk[0]) ** 2 + (zk[-1] - zk[0]) ** 2))
-        if net_disp < max(0.14, 0.5 * c.min_speed * dt_span):
-            return "stationary jitter"
-        if dt_span >= c.curvature_min_duration_s and len(t) >= 4:
-            if self._accel_bad(t, zk, strict=strict):
-                acc = 2.0 * np.polyfit(t, zk, 2)[0]
-                return f"vertical accel {acc:.1f} != -g"
+        if dt_span < max(c.min_duration_s, c.free_min_duration_s, c.curvature_min_duration_s):
+            return "collecting free-flight baseline"
+        reason = self._verticalEvidence(t, z_all[keep])
+        if reason is not None:
+            return reason
+        self._acceptedWindow = [p for p, accepted in zip(buf, keep) if accepted]
         return None
 
 
