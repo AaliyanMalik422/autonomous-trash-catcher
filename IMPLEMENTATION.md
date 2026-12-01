@@ -4,8 +4,9 @@
 
 ## December 1, 2026 — Current interception implementation
 
-**Use [EXHIBITION.md](EXHIBITION.md) for the current deployment, protocol, parameters
-and verification boundaries.** The dated bring-up narrative below is retained as
+**Deployment:** pull `main`, flash the updated `skid_steer_locomotion/` sketch
+with both included `.hpp` files, and use `python3 main.py --live --log-throws --show`.
+The dated bring-up narrative below is retained as
 historical evidence; older timing/tolerance claims are superseded by this section.
 
 - Operator reports: nearby paper balls; normal launch is `python3 main.py --live

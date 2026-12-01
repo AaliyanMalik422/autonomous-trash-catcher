@@ -4,8 +4,9 @@ An end-to-end stereo-vision and embedded robotics system that tracks thrown ligh
 
 > For a deep dive into calibrated parameters, tuning history, and engineering notes, see [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
-> **December 1 interception fix:** follow [EXHIBITION.md](EXHIBITION.md) to update
-> both Python and the ESP32 sketch. Live mode requires the new `CATCH1` firmware.
+> **Interception deployment:** pull `main` and upload the entire updated
+> `skid_steer_locomotion/` sketch folder to the ESP32 (including its `.hpp` headers).
+> Live mode requires the `CATCH1` firmware.
 > Software tests and the ESP32 build pass; physical catching after this update
 > still needs verification on the robot.
 

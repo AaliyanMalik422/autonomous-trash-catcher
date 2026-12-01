@@ -833,7 +833,7 @@ static void handleCmd(char *body) {
 			lastCmdMs = now;
 		}
 		portEXIT_CRITICAL(&stateMux);
-		if (available) {
+		if (result == catchAccepted) {
 			char reply[40];
 			snprintf(reply, sizeof(reply), "<ACK,CATCH,%lu>\n", (unsigned long)packet.throwId);
 			sendTo(reply);
