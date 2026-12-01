@@ -280,3 +280,20 @@ Current active defaults in `vision/stereo_tracker.py`:
    - Optional (only if catching is already repeatable): trigger `<DUMP>` / `/bin` manually on camera to showcase Module 3 tilt servos.
 4. **Video capture & Monday demo readiness (~60 min Sun):**
    - Capture 3–5 clean catches indoors + brief `--sim`/`--show` overlay + system walkthrough for Sunday night video submission; keep `robot.json` / `rig.json` checklist ready for Monday classroom lighting & floor check.
+
+
+---
+
+## Dec 2026 — Throw-coverage and latency changes (simulation-validated, NOT yet hardware-validated)
+
+| Change | Where | Why |
+|---|---|---|
+| `require_approach=False`; slow path for non-approaching throws | `trajectory/config.py`, `throw_filter.py`, `pipeline.py` | Vertical / sideways / away throws were rejected by the "approaching" rule (`vy` toward cameras >= 0.4 m/s). Sim: 2-13 % -> 90-99 % reaction. |
+| Drag slack while descending (`drag_tol=9`), none while ascending (`drag_up_tol=0`) | `throw_filter._accel_bad` | Tissue falls slower than g. Ascending slack was rejected: it let a hand wave through. |
+| `min_speed` 1.0 -> 0.5 m/s | `FilterConfig` | Slow tissue / apex of a vertical lob. |
+| `hold_after_impact_s` 0.40 -> 0.55 | `EngineConfig` | Sim tissue lands ~0.2 s after the gravity-only prediction. |
+| `--det-width` + `StereoCalibration.scaled()` | `vision/stereo_tracker.py`, `main.py` | Lets 720p/1080p, 60 fps streams use the 640x480-tuned detector. Needs recalibration at the new size. |
+| `CAM_SIZE/CAM_FPS/BITRATE/SCRCPY_EXTRA`, `max_buffers=2` | `start_cameras.sh` | Try faster modes / lower v4l2loopback buffering. `max_buffers` only applies when the module is reloaded. |
+| `tools/eval_throws.py`, `tools/bench_yolo.py`, `tests/test_free_throws.py` | new | Monte-Carlo success rates, YOLO benchmark, 12 new tests (58 total). |
+
+**Known limits.** (1) 60 fps is not offered at 640x480 by these phones (see section 2); a 60 fps mode means a new stereo calibration. (2) Slow-path throws confirm later (~0.35 s), leaving less time for the robot: a throw landing >0.5 m from home may be unreachable. (3) Pretrained YOLO still does not detect crumpled paper / tissue in flight; a custom-trained model would be needed to use YOLO as the primary detector. (4) Sim noise and drag are assumptions; tune on logged real throws.

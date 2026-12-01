@@ -212,6 +212,7 @@ def mode_live(a):
         calib, rig, detector_backend=a.detector, yolo_model=a.yolo_model,
         yolo_confidence=a.yolo_confidence, yolo_device=a.yolo_device,
         person_mask=(not a.no_person_mask), person_model=a.person_model,
+        det_width=(a.det_width or None),
     )
     eng = build_engine(a)
     rec = Recorder() if a.record else None
@@ -311,9 +312,14 @@ def mode_live(a):
                 if a.verbose:
                     print("[esp32]", line)
             if a.show:
-                vis = np.hstack([L, R])
+                if L.shape[1] != tracker.det_size[0]:     # preview in detection resolution (matches overlay coords, cheaper)
+                    Ls = cv2.resize(L, tracker.det_size, interpolation=cv2.INTER_AREA)
+                    Rs = cv2.resize(R, tracker.det_size, interpolation=cv2.INTER_AREA)
+                    vis = np.hstack([Ls, Rs])
+                else:
+                    vis = np.hstack([L, R])
                 dbg = getattr(tracker, "last_debug", {})
-                w_left = L.shape[1]
+                w_left = vis.shape[1] // 2
                 for x1, y1, x2, y2 in dbg.get("persons_l", ()):
                     cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 120, 0), 1)
                     cv2.putText(vis, "PERSON (ignored)", (x1, max(15, y1 - 4)),
@@ -379,6 +385,10 @@ def main():
     ap.add_argument("--yolo-device", default="cpu")
     ap.add_argument("--person-model", default="yolov8n.pt",
                     help="pretrained person detector used to ignore passersby in live mode")
+    ap.add_argument("--det-width", type=int, default=640,
+                    help="run detection on frames shrunk to this width (default 640: all pixel thresholds "
+                         "are tuned for 640x480). Use with a 720p/1080p 60 fps stream + a calibration made "
+                         "at that full size; 0 = no shrinking")
     ap.add_argument("--no-person-mask", action="store_true",
                     help="disable YOLOv8n person masking in live mode")
     ap.add_argument("--show", action="store_true")

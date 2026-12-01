@@ -59,6 +59,32 @@ class StereoCalibration:
     @property
     def baseline(self): return float(-self.P2[0, 3] / self.P2[0, 0])
 
+    def scaled(self, width: int) -> "StereoCalibration":
+        """Same rig expressed at a smaller image width (aspect kept).
+
+        Lets the tracker run its pixel-tuned detector on a downscaled copy of a 720p/1080p
+        stream: projection matrices are scaled, and the rectification maps are shrunk and
+        their pixel values rescaled, so 3D results are identical to running at full size.
+        """
+        w, h = self.image_size
+        if width >= w:
+            return self
+        s = width / float(w)
+        nh = int(round(h * s))
+        S = np.diag([s, s, 1.0])
+        P1, P2 = S @ self.P1, S @ self.P2
+
+        def shrink(maps):
+            if maps is None:
+                return None
+            # resize() samples the map at each small pixel's centre; the stored source coordinate
+            # must then be converted between pixel grids: x_small = (X_full + 0.5) * s - 0.5
+            mx = (cv2.resize(maps[0], (width, nh), interpolation=cv2.INTER_LINEAR) + 0.5) * s - 0.5
+            my = (cv2.resize(maps[1], (width, nh), interpolation=cv2.INTER_LINEAR) + 0.5) * s - 0.5
+            return mx.astype(np.float32), my.astype(np.float32)
+
+        return StereoCalibration((width, nh), P1, P2, shrink(self.map1), shrink(self.map2))
+
     def rectify(self, left, right):
         if self.map1 is None:
             return left, right
@@ -303,7 +329,16 @@ class StereoTracker:
                  det_cfg: Optional[DetectorConfig] = None, detector_backend: str = "blob",
                  yolo_model: str = "yoloe-26n-seg.pt", yolo_confidence: float = 0.18,
                  yolo_device: str = "cpu", person_mask: bool = False,
-                 person_model: str = "yolov8n.pt", person_masker=None):
+                 person_model: str = "yolov8n.pt", person_masker=None,
+                 det_width: Optional[int] = None):
+        # Detection runs at <= det_width px wide (all pixel thresholds are tuned for 640x480).
+        # Higher-resolution / 60 fps streams are shrunk first; 3D output is unchanged.
+        self.full_size = calib.image_size
+        self.det_width = det_width
+        if det_width and det_width < calib.image_size[0]:
+            calib = calib.scaled(int(det_width))
+        self.det_size = calib.image_size
+        self.det_scale = self.full_size[0] / float(self.det_size[0])   # full px = det px * det_scale
         self.calib = calib
         self.rig = rig or RigGeometry()
         self.cfg = det_cfg or DetectorConfig()
@@ -438,6 +473,10 @@ class StereoTracker:
         t = time.monotonic() if t is None else t
         t_left = t if t_left is None else t_left
         t_right = t if t_right is None else t_right
+        if left.shape[1] != self.det_size[0]:
+            dsize = self.det_size
+            left = cv2.resize(left, dsize, interpolation=cv2.INTER_AREA)
+            right = cv2.resize(right, dsize, interpolation=cv2.INTER_AREA)
         left, right = self.calib.rectify(left, right)
         confidence, object_class = 1.0, "unknown"
         n_l = n_r = 0

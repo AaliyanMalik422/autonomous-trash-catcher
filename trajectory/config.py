@@ -29,16 +29,34 @@ class FilterConfig:
     max_gap_s: float = 0.25        # no valid detection for this long -> drop track
     max_jump_m: float = 0.85       # per-frame jump beyond this -> outlier point
     min_points: int = 3            # points before a throw can be confirmed (~0.07 s at 30 fps)
-    min_speed: float = 1.0         # m/s total speed
+    min_speed: float = 0.5         # m/s total speed (a vertical lob / slow tissue is slow near its apex)
     max_speed: float = 18.0        # m/s total speed
     approach_sign: int = -1        # -1: Y decreases toward the robot/cameras
-    min_approach_speed: float = 0.4  # m/s along Y toward robot
+    require_approach: bool = False # True = old behaviour: only accept throws moving toward the cameras.
+                                   # False = ALSO accept vertical / sideways / away throws, but only after
+                                   # a longer, stricter gravity check (below): without a clear approach
+                                   # direction, a walker at constant height looks just like a sideways throw
+                                   # until the vertical curve is visible.
+    free_min_duration_s: float = 0.35   # baseline needed to confirm a non-approaching throw
+    free_min_gravity_frac: float = 0.5  # fitted vertical accel must be at least this fraction of g
+    min_approach_speed: float = 0.4  # m/s along Y toward robot (used only if require_approach)
     max_z_rms: float = 0.12        # m, rms of gravity-constrained vertical fit
     max_xy_rms: float = 0.16       # m, rms of linear horizontal fit (tolerates early stereo jitter)
     min_duration_s: float = 0.06   # track must span at least this long (3 frames @ 30 fps)
     curvature_min_duration_s: float = 0.08  # enforce -g curvature check once >= 0.08 s baseline exists
     reconsider_min_duration_s: float = 0.25  # re-check curvature on longer baseline
     curvature_tol: float = 6.0     # m/s^2 allowed deviation from -g (rejects acc~0 wall/arm motion)
+    curvature_sigmas: float = 0.0  # >0 widens the tolerance to this many standard errors of the fit.
+                                   # Left OFF: on short noisy tracks the standard error is huge, so any
+                                   # walker would pass. Short-track rejections are retried every frame.
+    drag_tol: float = 9.0          # m/s^2 extra slack for air drag on tissue / paper. Only granted while
+                                   # the object is clearly moving vertically (descending: falls slower
+                                   # than g; ascending: slows faster than g). A walker or hand wave at
+                                   # constant height gets no slack, so it is still rejected.
+    drag_up_tol: float = 0.0       # ascending slack stays 0: a hand wave decelerating at the top of its
+                                   # swing looks exactly like a tissue slowed by drag, so tissue is
+                                   # caught on its descent instead
+    drag_min_vz: float = 0.7       # m/s vertical speed needed before drag slack applies
 
 
 @dataclass
@@ -58,7 +76,7 @@ class EngineConfig:
     min_ttl_s: float = 0.01        # too late for skid-steer robot to react below this
     latency_s: float = 0.08        # camera+USB+processing+serial latency to subtract
     min_update_delta_m: float = 0.02   # don't resend if target moved less than this
-    hold_after_impact_s: float = 0.40  # stay put this long after predicted impact
+    hold_after_impact_s: float = 0.55  # stay put this long after predicted impact (drag makes tissue land ~0.2 s later than the gravity-only estimate)
     cooldown_s: float = 0.60
     return_home: bool = True
     # robot home position in camera frame + axis mapping to robot frame

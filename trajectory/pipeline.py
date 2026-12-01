@@ -69,6 +69,11 @@ class TrajectoryEngine:
         cry = max(-z.reach_y, min(z.reach_y, ry))
         return crx, cry, (crx != rx or cry != ry)
 
+    def _not_approaching(self, pred: Prediction) -> bool:
+        """Old 'must fly toward the cameras' rule; off by default so vertical/sideways throws work."""
+        f = self.cfg.filt
+        return f.require_approach and f.approach_sign * pred.vy < f.min_approach_speed
+
     def _make_command(self, pred: Prediction, ttl_eff: float) -> Command:
         e = self.cfg.engine
         cx, cy = self.correction.apply(pred.x, pred.y)
@@ -135,8 +140,7 @@ class TrajectoryEngine:
             return None
         if pred.sigma > e.max_sigma_m:
             return None
-        f = self.cfg.filt
-        if f.approach_sign * pred.vy < f.min_approach_speed:
+        if self._not_approaching(pred):
             return None
         if pred.sigma > e.send_sigma_m and (t - self._t_start) < e.max_wait_s:
             return None
@@ -161,8 +165,7 @@ class TrajectoryEngine:
         self.last_prediction = pred
         self._t_impact = pred.t_impact
         ttl_eff = pred.t_impact - t - e.latency_s
-        f = self.cfg.filt
-        if ttl_eff < e.min_ttl_s or pred.sigma > e.max_sigma_m or f.approach_sign * pred.vy < f.min_approach_speed:
+        if ttl_eff < e.min_ttl_s or pred.sigma > e.max_sigma_m or self._not_approaching(pred):
             return None
         cmd = self._make_command(pred, ttl_eff)
         if self._sent_xy is not None:

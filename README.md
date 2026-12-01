@@ -41,7 +41,7 @@ Two completely separate physical links keep latency predictable:
 | `esp32_wifi_link.py` | Safe connectivity check (`PING` only by default, `--move-test` for explicit `30 cm` floor test) |
 | `vision/` | Capture & clock smoothing (`cameras.py`), person-masked stereo blob tracker (`stereo_tracker.py`), checkerboard calibration (`calibrate_stereo.py`), time-sync (`sync_tool.py`), latency measurement (`latency_test.py`), diagnostics (`phones_check.py`, `list_cameras.py`, `preview.py`) |
 | `trajectory/` | Free-flight throw confirmation (`throw_filter.py`), weighted gravity-constrained predictor (`trajectory_predictor.py`), interception state machine (`pipeline.py`), landing correction (`calibration.py`), UDP link (`esp32_wifi_link.py`), shared config (`config.py`, `robot_config.py`) |
-| `tests/` | Automated unit and end-to-end async vision/trajectory/pipeline tests (`46` tests) |
+| `tests/` | Automated unit and end-to-end async vision/trajectory/pipeline tests (`58` tests) |
 
 ---
 
@@ -164,8 +164,17 @@ python3 main.py --replay logs/throw_0037.json
 
 ---
 
+## Catching more kinds of throws (Dec 2026)
+
+- **Any direction, not just toward the cameras.** `FilterConfig.require_approach = False` (default) also accepts vertical, sideways and away throws. Throws toward the cameras still confirm on the original fast path; the others need ~0.35 s of track and a clear gravity curve (`free_min_duration_s`, `free_min_gravity_frac`), so walkers and waving hands are still rejected. Set `require_approach = True` for the old behaviour.
+- **Light objects (tissue, paper).** While an object is clearly descending, the filter allows it to fall slower than g (`drag_tol`), and the robot holds `0.55 s` after the predicted impact because drag makes it land later.
+- **Higher resolution / 60 fps.** `python3 main.py --live --det-width 640 --fps 60` runs detection on a 640-wide shrunk copy so every pixel threshold stays valid. Requires a stereo calibration made at the camera's full size. Bring-up: `CAM_SIZE=1280x720 CAM_FPS=60 BITRATE=12M ./start_cameras.sh`.
+- **Offline checks:** `python -m tools.eval_throws --n 200 --fps 30 --noise 0.02` (success rate per throw style) and `python -m tools.bench_yolo` (YOLO speed on this laptop, CPU vs OpenVINO).
+
+---
+
 ## Project Status
 
-- **Module 1 (Stereo Vision & Trajectory Prediction):** Complete and validated end to end (`46` passing tests, real-time `30 FPS` dual phone capture, padded person masking, sub-5 cm landing predictions on live throws).
+- **Module 1 (Stereo Vision & Trajectory Prediction):** Complete and validated end to end (`58` passing tests, real-time `30 FPS` dual phone capture, padded person masking, sub-5 cm landing predictions on live throws).
 - **Module 2 (Skid-Steer Locomotion & Interception):** Complete and validated on hardware (`Trashy` Wi-Fi UDP protocol, closed-loop PI encoder velocity control, curve-and-drive `<POS>` interception, `<HOME>` return + heading realignment).
 - **Module 3 (Bin Dumping & Sensors):** Basic dumping implemented and verified at a functional level in hardware and code (tilt/gate servos mounted on dedicated 5 V power, `<DUMP>` UDP + `/bin` web UI); ultrasonic fill/rear sensors (`USE_BIN_SENSORS = 0`) omitted in hardware.
