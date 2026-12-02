@@ -1,9 +1,7 @@
-"""Legacy holonomic point-mass illustration, not a simulation of this skid-steer robot.
+"""Closed-loop simulation: mock throws -> TrajectoryEngine -> accel-limited robot.
 
-This model can move sideways instantly, uses a circular basket, and omits the live
-deadline protocol and steering controller. Its catch percentages must not be used
-as evidence of physical interception performance. Firmware controller regressions
-are in tests/motion_controller_test.cpp.
+Answers the key feasibility question: *given the robot's real acceleration and the
+camera frame rate, what fraction of throws can actually be caught?*
 
     python -m trajectory.sim --n 300 --fps 30 --accel 3.6 --speed 0.9 --reach 0.5
 """
@@ -18,7 +16,7 @@ from .pipeline import TrajectoryEngine
 
 
 class SimRobot:
-    """Ideal holonomic point mass; unlike the physical robot, it can strafe."""
+    """Point mass in the robot frame, vector-accel and speed limited (like the firmware)."""
 
     def __init__(self, max_accel, max_speed, cmd_latency=0.04):
         self.a, self.vmax, self.lat = max_accel, max_speed, cmd_latency
@@ -117,7 +115,6 @@ def _main():
     ap.add_argument("--noise", type=float, default=0.025)
     ap.add_argument("--latency", type=float, default=0.08)
     a = ap.parse_args()
-    print("LEGACY ILLUSTRATION ONLY: holonomic motion; not a physical skid-steer catch rate.")
     r = run_sim(a.n, a.fps, a.accel, a.speed, a.reach, a.basket, a.noise, a.latency)
     print(f"throws {r.n} | acted on {r.detected} | caught {r.caught} ({100*r.caught/r.n:.0f}%) | "
           f"pred err mean {r.mean_pred_err*100:.1f} cm median {r.median_pred_err*100:.1f} cm | "

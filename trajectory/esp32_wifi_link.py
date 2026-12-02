@@ -13,7 +13,6 @@ Run this file directly for a short test (THE CAR WILL MOVE 30 cm, wheels free or
     python esp32_wifi_link.py
 """
 import socket
-import math
 import threading
 import time
 from typing import List, Optional, Tuple
@@ -34,10 +33,6 @@ class ESP32WifiLink:
         self.last_ack: Optional[Tuple[str, float]] = None                   # (name, rx_time)
         self.last_dump: Optional[Tuple[str, float]] = None                  # (status, rx_time)
         self.last_fill: Optional[Tuple[float, float, float]] = None         # (fill_cm, rear_cm, rx_time)
-        self.heading = None  # (radians, receive time), optional sixth ODO field
-        self.capabilities = {"CATCH1"} if dry_run else set()
-        self.catchAck = None  # (throw id, receive time)
-        self.ackTimes = {}
 
         if not dry_run:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -76,11 +71,11 @@ class ESP32WifiLink:
     def zero(self) -> bool:
         return self._send("<ZERO>\n", force=True)
 
-    def home(self, throwId: int = 0) -> bool:
-        return self._send(f"<HOME,{throwId}>\n" if throwId else "<HOME>\n", force=True)
+    def home(self) -> bool:
+        return self._send("<HOME>\n", force=True)
 
-    def stop(self, throwId: int = 0) -> bool:
-        return self._send(f"<STOP,{throwId}>\n" if throwId else "<STOP>\n", force=True)
+    def stop(self) -> bool:
+        return self._send("<STOP>\n", force=True)
 
     def pos(self, x: float, y: float) -> bool:
         return self._send(f"<POS,{x:.3f},{y:.3f}>\n")
@@ -88,22 +83,6 @@ class ESP32WifiLink:
     def send_target(self, x: float, y: float) -> bool:
         """Alias for pos() to provide drop-in compatibility with ESP32Link."""
         return self.pos(x, y)
-
-    def catch(self, throwId: int, x: float, y: float, remaining_s: float) -> bool:
-        """Deadline-aware target; the caller must recompute remaining time on every retry."""
-        if (not 0 < throwId <= 2147483647 or
-                not all(math.isfinite(v) for v in (x, y, remaining_s)) or remaining_s <= 0):
-            return False
-        remainingMs = min(4000, int(remaining_s * 1000))
-        if remainingMs < 1:
-            return False
-        return self._send(f"<CATCH,{throwId},{x:.3f},{y:.3f},{remainingMs}>\n", force=True)
-
-    def endCatch(self, throwId: int) -> bool:
-        """Close even an unseen ID, so a delayed first target cannot restart it."""
-        if not 0 < throwId <= 2147483647:
-            return False
-        return self._send(f"<CATCH,{throwId},0.000,0.000,0>\n", force=True)
 
     def vel(self, vx: float, vy: float, w: float) -> bool:
         return self._send(f"<VEL,{vx:.3f},{vy:.3f},{w:.3f}>\n")
@@ -128,38 +107,29 @@ class ESP32WifiLink:
                 continue
             except OSError:
                 break
-            self.parseReply(data.decode(errors="ignore"))
-
-    def parseReply(self, text: str, now=None):
-        now = time.monotonic() if now is None else now
-        for chunk in text.split(">"):
-            chunk = chunk.strip()
-            if not chunk.startswith("<"):
-                continue
-            parts = chunk[1:].split(",")
-            try:
+            now = time.monotonic()
+            text = data.decode(errors="ignore")
+            for chunk in text.split(">"):
+                chunk = chunk.strip()
+                if not chunk.startswith("<"):
+                    continue
+                parts = chunk[1:].split(",")
                 if parts[0] == "ODO" and len(parts) >= 5:
-                    values = tuple(float(p) for p in parts[1:5])
-                    if not all(math.isfinite(v) for v in values):
+                    try:
+                        x, y, vx, vy = (float(p) for p in parts[1:5])
+                    except ValueError:
                         continue
-                    self.odo = (*values, now)
-                    if len(parts) >= 6:
-                        theta = float(parts[5])
-                        if math.isfinite(theta):
-                            self.heading = (theta, now)
-                elif parts[0] == "CAPS":
-                    self.capabilities.update(parts[1:])
+                    self.odo = (x, y, vx, vy, now)
                 elif parts[0] == "ACK" and len(parts) >= 2:
                     self.last_ack = (parts[1], now)
-                    self.ackTimes[parts[1]] = now
-                    if parts[1] == "CATCH" and len(parts) >= 3:
-                        self.catchAck = (int(parts[2]), now)
                 elif parts[0] == "DUMP" and len(parts) >= 2:
                     self.last_dump = (parts[1], now)
                 elif parts[0] == "FILL" and len(parts) >= 3:
-                    self.last_fill = (float(parts[1]), float(parts[2]), now)
-            except (ValueError, OverflowError):
-                continue
+                    try:
+                        fill_cm, rear_cm = float(parts[1]), float(parts[2])
+                    except ValueError:
+                        continue
+                    self.last_fill = (fill_cm, rear_cm, now)
 
     def odo_age_s(self) -> Optional[float]:
         return None if self.odo is None else time.monotonic() - self.odo[4]

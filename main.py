@@ -28,7 +28,6 @@ from trajectory.calibration import LandingCorrection, ThrowLogger
 from trajectory.config import Config
 from trajectory.mock_vision import MockStereoCamera
 from trajectory.pipeline import ACTIVE, IDLE, TrajectoryEngine
-from trajectory.live_control import LiveController
 from trajectory.robot_config import DEFAULT_PATH, load_settings
 
 
@@ -132,8 +131,7 @@ def run_packets(packets, eng, link, realtime=False, quiet=False):
                 time.sleep(1.0)
                 link.home()
                 time.sleep(1.5)
-            if c.kind == "home" or eng.state != ACTIVE:
-                break
+            break
 
 
 def mode_sim(a):
@@ -165,20 +163,16 @@ def mode_sim(a):
 
 
 def mode_sim_vision(a):
-    from vision.stereo_tracker import RigGeometry, StereoCalibration, StereoTracker
+    from vision.stereo_tracker import StereoTracker
     from vision.synthetic import SyntheticRig
-    # Keep this demo's whole arc in view; an off-screen random lob cannot test interception.
-    rig = SyntheticRig(calib=StereoCalibration.ideal(focal_px=400.0),
-                       rig=RigGeometry(cam_height_m=0.6), seed=a.seed)
+    rig = SyntheticRig(seed=a.seed)
     tr = StereoTracker(rig.calib, rig.rig)
     for i in range(40):
         tr.process(*rig.render(None), t=-1 + i * 0.01)
     eng = build_engine(a)
     link = make_link(a, force_dry_run=True)
     cam = MockStereoCamera(fps=a.fps, noise_std_meters=0.0, seed=a.seed)
-    pk, tl = cam.generate_throw(start_pos=(eng.cfg.engine.home_x - 0.25,
-                                          eng.cfg.engine.home_y + 1.7, 0.9),
-                                velocity=(0.45, -2.5, 1.8))
+    pk, tl = cam.random_throw(home=(eng.cfg.engine.home_x, eng.cfg.engine.home_y))
     print(f"true landing X={tl['X_land']:+.3f} Y={tl['Y_land']:+.3f}")
     pkts, errs = [], []
     for p in pk:
@@ -196,48 +190,10 @@ def mode_replay(a):
     run_packets(pk, build_engine(a), make_link(a, force_dry_run=not a.realtime), realtime=a.realtime)
 
 
-def verifyLiveLink(link, allowLegacy=False):
-    if link.dry_run:
-        link.zero()
-        return
-    deadline = time.monotonic() + 1.5
-    lastPing = 0.0
-    started = time.monotonic()
-    while time.monotonic() < deadline:
-        now = time.monotonic()
-        if now - lastPing >= 0.15:
-            link.ping()
-            lastPing = now
-        if link.ackTimes.get("PING", 0.0) >= started and ("CATCH1" in link.capabilities or allowLegacy):
-            break
-        time.sleep(0.01)
-    if link.ackTimes.get("PING", 0.0) < started:
-        raise SystemExit("No ESP32 reply. Connect to Trashy Wi-Fi; no motion target was sent.")
-    legacy = "CATCH1" not in link.capabilities
-    if legacy and not allowLegacy:
-        raise SystemExit("Original ESP32 firmware detected. Use --legacy-firmware for supervised "
-                         "operation with the restored POS/HOME/STOP protocol.")
-    link.legacyFirmware = legacy
-    if legacy:
-        print("[warn] Original firmware: Python enforces the deadline; no firmware catch watchdog "
-              "or heading telemetry. Keep the robot supervised and the floor clear.")
-    for attempt in range(3):
-        sentAt = time.monotonic()
-        link.zero()
-        deadline = sentAt + 0.25
-        while time.monotonic() < deadline:
-            if link.ackTimes.get("ZERO", 0.0) >= sentAt:
-                print("[init] ESP32 " + ("legacy POS" if legacy else "CATCH1") + " verified; home coordinate zeroed")
-                return
-            time.sleep(0.01)
-    raise SystemExit("ESP32 did not acknowledge ZERO; no motion target was sent.")
-
-
 def mode_live(a):
     import cv2
     from vision.cameras import StereoCameras
     from vision.stereo_tracker import RigGeometry, StereoCalibration, StereoTracker
-    from vision.recording import LatestVideoRecorder
     for src in (a.left, a.right):
         if "PHONE" in str(src):
             raise SystemExit("Camera sources are still placeholders. Edit config/robot.json "
@@ -256,80 +212,108 @@ def mode_live(a):
         calib, rig, detector_backend=a.detector, yolo_model=a.yolo_model,
         yolo_confidence=a.yolo_confidence, yolo_device=a.yolo_device,
         person_mask=(not a.no_person_mask), person_model=a.person_model,
-        det_width=(a.det_width or None),
     )
     eng = build_engine(a)
     rec = Recorder() if a.record else None
     raw_writer = None
     if a.record:
         os.makedirs("logs", exist_ok=True)
-        raw_writer = LatestVideoRecorder("logs/live_stereo.mp4", a.fps,
-                                         (calib.image_size[0] * 2, calib.image_size[1]))
+        raw_writer = cv2.VideoWriter("logs/live_stereo.mp4", cv2.VideoWriter_fourcc(*"mp4v"),
+                                     float(a.fps), (calib.image_size[0] * 2, calib.image_size[1]))
     dbg_counts = {}
     cams = StereoCameras(a.left, a.right, calib.image_size[0], calib.image_size[1], a.fps, a.swap,
                          right_offset_s=a.right_offset_ms / 1000.0)
     link = make_link(a)
-    control = LiveController(link, "logs/live_events.jsonl" if a.log_throws else None)
     seq, was_active = -1, False
-    lastPreview = lastStatus = 0.0
-    frameCount, rateStarted, processedFps = 0, time.monotonic(), 0.0
+    keepalive_cmd, keepalive_until, last_keepalive_t = None, 0.0, 0.0
+
+    def _track_keepalive(cmd, now):
+        nonlocal keepalive_cmd, keepalive_until, last_keepalive_t
+        if cmd is None:
+            return
+        last_keepalive_t = now
+        if cmd.kind == "target":
+            keepalive_cmd = cmd
+            keepalive_until = now + 5.0
+        elif cmd.kind == "home":
+            keepalive_cmd = cmd
+            keepalive_until = now + 6.0
+        elif cmd.kind == "stop":
+            keepalive_cmd = None
+            keepalive_until = 0.0
+
+    def _maybe_keepalive(now):
+        nonlocal keepalive_cmd, last_keepalive_t
+        if keepalive_cmd is None or now > keepalive_until:
+            keepalive_cmd = None
+            return
+        interval = 0.5 if keepalive_cmd.kind == "home" else 1.0
+        if now - last_keepalive_t >= interval:
+            dispatch(keepalive_cmd, link, verbose=False)
+            last_keepalive_t = now
 
     try:
-        verifyLiveLink(link, getattr(a, "legacy_firmware", False))
+        if not a.dry_run:
+            link.ping()
+            deadline = time.monotonic() + 1.5
+            while link.last_ack is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if link.last_ack is None or link.last_ack[0] != "PING":
+                raise SystemExit("No <ACK,PING> from the skid-steer ESP32. Check the Trashy Wi-Fi connection; no motion command was sent.")
+            print("[init] ESP32 Wi-Fi link verified")
+            t_zero = time.monotonic()
+            link.zero()
+            zero_ok = False
+            for attempt in range(2):
+                deadline = time.monotonic() + 0.25
+                while time.monotonic() < deadline:
+                    if link.last_ack is not None and link.last_ack[0] == "ZERO" and link.last_ack[1] >= t_zero:
+                        zero_ok = True
+                        break
+                    time.sleep(0.02)
+                if zero_ok:
+                    break
+                if attempt == 0:
+                    t_zero = time.monotonic()
+                    link.zero()
+            if not zero_ok:
+                print("[warn] no <ACK,ZERO> received from ESP32")
+        else:
+            link.zero()
         print("Learning background... keep the zone empty for ~2 s. Press q (with --show) or Ctrl+C to quit.")
         while True:
-            control.service()
-            r = cams.read(seq, timeout=0.02)
+            r = cams.read(seq, timeout=0.5)
             now = time.monotonic()
             if r is None:
                 eng_cmd = eng.tick(now)
-                control.accept(eng_cmd, now)
-                control.service(now)
-                if a.show and cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
+                dispatch(eng_cmd, link)
+                _track_keepalive(eng_cmd, now)
+                if eng_cmd is None:
+                    _maybe_keepalive(now)
                 continue
             t, L, R, seq = r
-            if now - t > 0.15:
-                dbg_counts["stale_pair"] = dbg_counts.get("stale_pair", 0) + 1
-                control.accept(eng.tick(now), now)
-                if a.show and cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
-                continue
+            if raw_writer is not None:
+                raw_writer.write(np.hstack([L, R]))
             pkt = tracker.process(L, R, t, *cams.last_times)
-            now = time.monotonic()
             reason = getattr(tracker, "last_debug", {}).get("reason", "?")
             dbg_counts[reason] = dbg_counts.get(reason, 0) + 1
-            if eng.state != ACTIVE and not control.readyForThrow(now):
-                eng.filter.reset()
-                cmd = eng.tick(now)
-            else:
-                cmd = eng.update(pkt, now=now)
-            now = time.monotonic()
-            sent = control.accept(cmd, now)
-            control.service(now)
-            if cmd is not None and (sent or a.verbose):
-                print(f"[cmd] {cmd.kind} x={cmd.x:+.3f} y={cmd.y:+.3f} "
-                      f"ttl={cmd.ttl:.2f}s | {control.lastReason}")
-            if raw_writer is not None:
-                raw_writer.submit(t, L, R)
+            cmd = eng.update(pkt)
+            dispatch(cmd, link)
+            _track_keepalive(cmd, now)
+            if cmd is None:
+                _maybe_keepalive(now)
             if rec:
                 rec.feed(pkt, eng.state)
                 if was_active and eng.state != ACTIVE:
                     rec.finish()
             was_active = eng.state == ACTIVE
-            if a.verbose and now - lastStatus >= 0.5:
-                for line in link.poll():
+            for line in link.poll():
+                if a.verbose:
                     print("[esp32]", line)
-                lastStatus = now
-            frameCount += 1
-            if now - rateStarted >= 1.0:
-                processedFps = frameCount / (now - rateStarted)
-                frameCount, rateStarted = 0, now
-            if a.show and now - lastPreview >= 1.0 / 15.0:
-                lastPreview = now
-                vis = np.hstack(tracker.preview_frames)
+            if a.show:
+                vis = np.hstack([L, R])
                 dbg = getattr(tracker, "last_debug", {})
-                w_left = vis.shape[1] // 2
+                w_left = L.shape[1]
                 for x1, y1, x2, y2 in dbg.get("persons_l", ()):
                     cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 120, 0), 1)
                     cv2.putText(vis, "PERSON (ignored)", (x1, max(15, y1 - 4)),
@@ -346,26 +330,20 @@ def mode_live(a):
                             cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0) if pkt["detected"] else (0, 200, 255), 2)
                 cv2.putText(vis, f"filt: {eng.filter.last_reason}", (10, 50),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 1)
-                cv2.putText(vis, f"{control.lastReason} | {processedFps:.1f} pairs/s | age {(now-t)*1000:.0f}ms",
-                            (10, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
                 cv2.imshow("stereo", vis)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
     except KeyboardInterrupt:
         pass
     finally:
-        if not getattr(link, "legacyFirmware", False):
-            link.endCatch(max(control.cancelledId, eng._throwId))
-        link.close()
         if dbg_counts:
             print("[diag] stereo summary:", dbg_counts)
         if raw_writer is not None:
-            raw_writer.close()
-            print(f"[rec] saved logs/live_stereo.mp4; dropped {raw_writer.dropped} recording frames")
-            if raw_writer.error:
-                print(f"[warn] video recorder: {raw_writer.error}")
+            raw_writer.release()
+            print("[rec] saved logs/live_stereo.mp4")
         tracker.close()
         cams.release()
+        link.close()
         cv2.destroyAllWindows()
 
 
@@ -381,8 +359,6 @@ def main():
                     help="compatibility flag (Wi-Fi UDP is always active in --live)")
     ap.add_argument("--wifi-port", type=int, help="skid-steer UDP port (default 4210)")
     ap.add_argument("--dry-run", action="store_true", help="print commands instead of sending")
-    ap.add_argument("--legacy-firmware", action="store_true",
-                    help="explicitly allow original POS firmware; host-side deadline only, supervised use")
     ap.add_argument("--calib")
     ap.add_argument("--rig", help="JSON with cam_height_m, pitch_deg, cam_x_m, cam_y_m")
     ap.add_argument("--correction", help="calibration.json from trajectory.calibration fit")
@@ -403,10 +379,6 @@ def main():
     ap.add_argument("--yolo-device", default="cpu")
     ap.add_argument("--person-model", default="yolov8n.pt",
                     help="pretrained person detector used to ignore passersby in live mode")
-    ap.add_argument("--det-width", type=int, default=640,
-                    help="run detection on frames shrunk to this width (default 640: all pixel thresholds "
-                         "are tuned for 640x480). Use with a 720p/1080p 60 fps stream + a calibration made "
-                         "at that full size; 0 = no shrinking")
     ap.add_argument("--no-person-mask", action="store_true",
                     help="disable YOLOv8n person masking in live mode")
     ap.add_argument("--show", action="store_true")

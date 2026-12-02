@@ -59,32 +59,6 @@ class StereoCalibration:
     @property
     def baseline(self): return float(-self.P2[0, 3] / self.P2[0, 0])
 
-    def scaled(self, width: int) -> "StereoCalibration":
-        """Same rig expressed at a smaller image width (aspect kept).
-
-        Lets the tracker run its pixel-tuned detector on a downscaled copy of a 720p/1080p
-        stream: projection matrices are scaled, and the rectification maps are shrunk and
-        their pixel values rescaled, so 3D results are identical to running at full size.
-        """
-        w, h = self.image_size
-        if width >= w:
-            return self
-        s = width / float(w)
-        nh = int(round(h * s))
-        S = np.diag([s, s, 1.0])
-        P1, P2 = S @ self.P1, S @ self.P2
-
-        def shrink(maps):
-            if maps is None:
-                return None
-            # resize() samples the map at each small pixel's centre; the stored source coordinate
-            # must then be converted between pixel grids: x_small = (X_full + 0.5) * s - 0.5
-            mx = (cv2.resize(maps[0], (width, nh), interpolation=cv2.INTER_LINEAR) + 0.5) * s - 0.5
-            my = (cv2.resize(maps[1], (width, nh), interpolation=cv2.INTER_LINEAR) + 0.5) * s - 0.5
-            return mx.astype(np.float32), my.astype(np.float32)
-
-        return StereoCalibration((width, nh), P1, P2, shrink(self.map1), shrink(self.map2))
-
     def rectify(self, left, right):
         if self.map1 is None:
             return left, right
@@ -181,8 +155,8 @@ class BlobDetector:
             # Guard against global exposure/auto-gain jumps lighting up the entire frame.
             if np.count_nonzero(gate) < 0.15 * gate.size:
                 motion_gate = gate
-            # absdiff also contains the object's previous position. Keep it only as a gate;
-            # adding those pixels to foreground makes proximity tracking follow a ghost.
+            if np.count_nonzero(diff_mask) < 0.15 * diff_mask.size:
+                mask = cv2.bitwise_or(mask, diff_mask)
         self._prev_gray = gray
 
         # Close first to bridge fragmented motion-blurred streaks, then open to drop isolated specks.
@@ -299,23 +273,19 @@ class AsyncPersonMasker:
                 continue
             last_run = time.monotonic()
             res = self.model.predict(
-                [pair[0], pair[1]], imgsz=self.imgsz, conf=self.conf,
+                list(pair), imgsz=self.imgsz, conf=self.conf,
                 classes=[0], device=self.device, verbose=False,
             )
             bl = [tuple(map(int, b.xyxy[0].tolist())) for b in (res[0].boxes or [])]
             br = [tuple(map(int, b.xyxy[0].tolist())) for b in (res[1].boxes or [])]
             with self._lock:
-                # Inference time is part of mask age; an old result is not fresh on arrival.
-                self._boxes_t = pair[2]
-                self._boxes = (bl, br) if time.monotonic() - self._boxes_t <= self.ttl_s else ([], [])
+                self._boxes = (bl, br)
+                self._boxes_t = time.monotonic()
 
     def update_and_get(self, left, right):
-        submittedAt = time.monotonic()
         with self._lock:
-            self._pending = (left, right, submittedAt)
-            if submittedAt - self._boxes_t > self.ttl_s:
-                self._boxes = ([], [])
-            boxes = self._boxes
+            self._pending = (left, right)
+            boxes = self._boxes if (time.monotonic() - self._boxes_t) <= self.ttl_s else ([], [])
         self._event.set()
         return boxes
 
@@ -333,21 +303,11 @@ class StereoTracker:
                  det_cfg: Optional[DetectorConfig] = None, detector_backend: str = "blob",
                  yolo_model: str = "yoloe-26n-seg.pt", yolo_confidence: float = 0.18,
                  yolo_device: str = "cpu", person_mask: bool = False,
-                 person_model: str = "yolov8n.pt", person_masker=None,
-                 det_width: Optional[int] = None):
-        # Detection runs at <= det_width px wide (all pixel thresholds are tuned for 640x480).
-        # Higher-resolution / 60 fps streams are shrunk first; 3D output is unchanged.
-        self.full_size = calib.image_size
-        self.det_width = det_width
-        if det_width and det_width < calib.image_size[0]:
-            calib = calib.scaled(int(det_width))
-        self.det_size = calib.image_size
-        self.det_scale = self.full_size[0] / float(self.det_size[0])   # full px = det px * det_scale
+                 person_model: str = "yolov8n.pt", person_masker=None):
         self.calib = calib
         self.rig = rig or RigGeometry()
         self.cfg = det_cfg or DetectorConfig()
         self.detector_backend = detector_backend
-        self.preview_frames = None
         self.person_masker = person_masker
         if self.person_masker is None and person_mask and detector_backend == "blob":
             if os.path.exists(person_model):
@@ -410,7 +370,7 @@ class StereoTracker:
             return None
         return xc, yc, zc
 
-    def _align(self, key, t_cam, u, v, t_ref, max_dt=0.10):
+    def _align(self, key, t_cam, u, v, t_ref, max_dt=0.05):
         """Move a detection from its own capture time to t_ref using that camera's own motion.
 
         Two phones are never exactly in sync. A ball moving sideways at 1.5 m/s with the
@@ -424,12 +384,6 @@ class StereoTracker:
         dt = t_cam - prev[0]
         if not (1e-4 < dt <= max_dt):
             return u, v
-        if dt > 0.05:
-            # One skipped frame must not disable stereo timing correction for an intact track.
-            lastXY = self._last_l if key == "L" else self._last_r
-            if (lastXY is None or self._miss_count > 2 or abs(t_ref - t_cam) > 0.02
-                    or np.hypot(u - lastXY[0], v - lastXY[1]) > 80.0):
-                return u, v
         k = (t_ref - t_cam) / dt
         return u + (u - prev[1]) * k, v + (v - prev[2]) * k
 
@@ -484,12 +438,7 @@ class StereoTracker:
         t = time.monotonic() if t is None else t
         t_left = t if t_left is None else t_left
         t_right = t if t_right is None else t_right
-        if left.shape[1] != self.det_size[0]:
-            dsize = self.det_size
-            left = cv2.resize(left, dsize, interpolation=cv2.INTER_AREA)
-            right = cv2.resize(right, dsize, interpolation=cv2.INTER_AREA)
         left, right = self.calib.rectify(left, right)
-        self.preview_frames = (left, right)
         confidence, object_class = 1.0, "unknown"
         n_l = n_r = 0
         if self.detector_backend == "yoloe":
