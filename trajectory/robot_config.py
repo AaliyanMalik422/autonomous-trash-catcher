@@ -27,7 +27,6 @@ class RobotSettings:
     wifi_port: int = 4210              # default ESP32 UDP port
     home_x: float = 0.0                # robot rest position in world frame (m)
     home_y: float = 1.3
-    target_z: float = 0.24            # floor-to-basket-rim height (m)
     # --- files produced during bring-up ---
     calib: str = "stereo_calib.npz"
     rig: str = "rig.json"

@@ -13,14 +13,7 @@ An end-to-end stereo-vision and embedded robotics system that tracks thrown ligh
 > in commit `cc2ff03` and can still be used with normal live mode.
 > Wi-Fi startup is unchanged between versions; rollback does not establish that
 > a power or boot failure is resolved.
->
-> **Exhibition profile:** 640x480 at 30 FPS, home Y = 0.60 m, measured
-> floor-to-rim height = 0.29 m. Start with `CAM_SIZE=640x480 CAM_FPS=30 BITRATE=2M ./start_cameras.sh`.
-> Use the original matching 640x480 stereo calibration. Previous empirical landing
-> corrections are disabled by default because the rim height changed.
-> With `--log-throws`, `logs/live_events.jsonl` records predicted world coordinates,
-> robot-relative targets, session metadata and rejected/accepted decisions. The CSV
-> remains a prediction log, not a measurement of real landings or successful catches.
+
 
 ---
 
@@ -54,7 +47,7 @@ Two completely separate physical links keep latency predictable:
 |---|---|
 | `main.py` | End-to-end orchestrator (`--live`, `--sim`, `--sim-vision`, `--replay`), UDP keepalives, preview overlay, and throw logger/recorder |
 | `start_cameras.sh`, `stop_cameras.sh` | Launches/stops both Android `scrcpy` camera feeds into `v4l2loopback` (`/dev/video10`, `/dev/video11`) |
-| `config/robot.json`, `rig.json` | Active camera sources, frame timing offset (`16.1 ms`), end-to-end latency (`0.12 s`), robot home (`home_y = 0.60 m`), and camera mount geometry (`cam_height_m = 0.78`, `pitch_deg = 14.0°`) |
+| `config/robot.json`, `rig.json` | Active camera sources, frame timing offset (`16.1 ms`), end-to-end latency (`0.12 s`), robot home (`home_y = 0.69 m`), and camera mount geometry (`cam_height_m = 0.78`, `pitch_deg = 14.0°`) |
 | `skid_steer_locomotion/skid_steer_locomotion.ino` | ESP32 Core 1 `200 Hz` PI wheel controller, quadrature encoder odometry, curve-and-drive `<POS,x,y>` intercept, `<HOME>` heading-0 return, UDP server (`4210`), and web control UI (`/` and `/bin`) |
 | `esp32_wifi_link.py` | Safe connectivity check (`PING` only by default, `--move-test` for explicit `30 cm` floor test) |
 | `vision/` | Capture & clock smoothing (`cameras.py`), person-masked stereo blob tracker (`stereo_tracker.py`), checkerboard calibration (`calibrate_stereo.py`), time-sync (`sync_tool.py`), latency measurement (`latency_test.py`), diagnostics (`phones_check.py`, `list_cameras.py`, `preview.py`) |
@@ -72,7 +65,7 @@ Two completely separate physical links keep latency predictable:
   - Asynchronous `AsyncPersonMasker` (`yolov8n.pt` @ ~7 Hz on CPU) suppresses the thrower's body and outstretched sleeves (`±22 px` X / `±12 px` Y padding). Cache age includes inference time.
 - **Free-flight filtering & prediction (`trajectory/`):**
   - `ThrowFilter` accepts all directions after at least six points / 0.16 s, statistically downward acceleration, fitted vertical excursion and a consistent follow-up observation. Clean 30 FPS tracks can confirm at 0.20 s; noisy tracks need more evidence. Prediction uses the same accepted observation window.
-  - `TrajectoryPredictor` solves gravity-constrained least squares with recency weighting and MAD outlier rejection to predict landing `(x, y)` at basket rim height (`target_z = 0.29 m`) and 1-sigma uncertainty (`sigma`).
+  - `TrajectoryPredictor` solves gravity-constrained least squares with recency weighting and MAD outlier rejection to predict landing `(x, y)` at basket rim height (`target_z = 0.24 m`) and 1-sigma uncertainty (`sigma`).
   - `TrajectoryEngine` produces predictions with `sigma <= 0.28 m`, refines targets mid-flight and retains an absolute interception deadline. `LiveController` rejects expired/clipped/physically impossible moves using fresh robot pose and sends `<CATCH,id,x,y,ms>`. The robot stops pursuit at the deadline, holds, then returns home. A new throw waits for actual home position and heading.
 
 ### Module 2 — Skid-Steer Locomotion & Interception (ESP32)
@@ -93,7 +86,7 @@ Two completely separate physical links keep latency predictable:
 
 - **World / Camera frame:** `+X` right of the camera rig, `+Y` forward toward the throwing zone, `+Z` up from the floor (`m`).
 - **Robot frame:** `+x` right, `+y` forward from the `<ZERO>` origin. At live startup, `main.py` sends `<ZERO>` and waits for `<ACK,ZERO>`.
-- **Pre-run placement:** Place the robot centered at **`home_x = 0.0 m`, `home_y = 0.60 m`** (centering the middle of the `29 × 18 cm` basket under predicted landings) facing **`+Y`** away from the cameras.
+- **Pre-run placement:** Place the robot centered at **`home_x = 0.0 m`, `home_y = 0.69 m`** (centering the middle of the `29 × 18 cm` basket under predicted landings) facing **`+Y`** away from the cameras.
 
 ---
 
@@ -124,7 +117,7 @@ Build with core 3.3.13. Use `--legacy-firmware` for the restored original sketch
    ./start_cameras.sh
    ```
    *(To stop the streams later, run `./stop_cameras.sh`.)*
-2. **Power on the robot** (at `home_x = 0.0`, `home_y = 0.60 m`, facing `+Y`) and connect the laptop to the **`Trashy`** Wi-Fi AP (default `192.168.4.1`).
+2. **Power on the robot** (at `home_x = 0.0`, `home_y = 0.69 m`, facing `+Y`) and connect the laptop to the **`Trashy`** Wi-Fi AP (default `192.168.4.1`).
 3. **Verify robot communication (safe ping only):**
    ```bash
    python3 esp32_wifi_link.py
@@ -190,7 +183,7 @@ python3 main.py --replay logs/throw_0037.json
 
 - **Any direction, not just toward the cameras.** `FilterConfig.require_approach = False` (default) also accepts vertical, sideways and away throws. Throws toward the cameras still confirm on the original fast path; the others need ~0.35 s of track and a clear gravity curve (`free_min_duration_s`, `free_min_gravity_frac`), so walkers and waving hands are still rejected. Set `require_approach = True` for the old behaviour.
 - **Light objects (tissue, paper).** While an object is clearly descending, the filter allows it to fall slower than g (`drag_tol`), and the robot holds `0.55 s` after the predicted impact because drag makes it land later.
-- **Higher resolution / 60 fps.** `python3 main.py --live --det-width 640 --width 1280 --height 720 --fps 60` runs detection on a 640-wide shrunk copy so every pixel threshold stays valid. Requires a stereo calibration made at the camera's full size. Bring-up: `CAM_SIZE=1280x720 CAM_FPS=60 BITRATE=12M ./start_cameras.sh`.
+- **Higher resolution / 60 fps.** `python3 main.py --live --det-width 640 --fps 60` runs detection on a 640-wide shrunk copy so every pixel threshold stays valid. Requires a stereo calibration made at the camera's full size. Bring-up: `CAM_SIZE=1280x720 CAM_FPS=60 BITRATE=12M ./start_cameras.sh`.
 - **Offline checks:** `python -m tools.eval_throws --n 200 --fps 30 --noise 0.02` (success rate per throw style) and `python -m tools.bench_yolo` (YOLO speed on this laptop, CPU vs OpenVINO).
 
 ---

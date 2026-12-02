@@ -67,8 +67,6 @@ class Recorder:
 def build_engine(a):
     cfg = Config()
     cfg.engine.home_x, cfg.engine.home_y = a.home_x, a.home_y
-    if getattr(a, "target_z", None) is not None:
-        cfg.pred.target_z = a.target_z
     if getattr(a, "latency_s", None) is not None:
         cfg.engine.latency_s = a.latency_s
     if a.correction and os.path.exists(a.correction):
@@ -248,19 +246,12 @@ def mode_live(a):
         raise SystemExit(f"No stereo calibration at {a.calib}. Run: python -m vision.calibrate_stereo capture / solve "
                          "(see README, phone bring-up step 3).")
     calib = StereoCalibration.load(a.calib)
-    expectedSize = (a.width, a.height)
-    if calib.image_size != expectedSize:
-        raise SystemExit(f"Calibration is {calib.image_size[0]}x{calib.image_size[1]}, but the configured "
-                         f"camera mode is {a.width}x{a.height}. Use the matching stereo calibration; "
-                         "do not resize an unrelated calibration.")
     if a.rig and os.path.exists(a.rig):
         rig = RigGeometry.load(a.rig)
     else:
         print(f"[warn] {a.rig} not found: using default rig geometry (height 1.0 m, no tilt) - 3D heights will be wrong")
         rig = RigGeometry()
-    print(f"[init] cameras {a.left} | {a.right}  {a.width}x{a.height} @ {a.fps} fps  "
-          f"offset {a.right_offset_ms} ms  latency {a.latency_s} s")
-    print(f"[init] home X={a.home_x:+.3f} Y={a.home_y:+.3f} m; floor-to-rim Z={a.target_z:.3f} m")
+    print(f"[init] cameras {a.left} | {a.right}  {a.fps} fps  offset {a.right_offset_ms} ms  latency {a.latency_s} s")
     tracker = StereoTracker(
         calib, rig, detector_backend=a.detector, yolo_model=a.yolo_model,
         yolo_confidence=a.yolo_confidence, yolo_device=a.yolo_device,
@@ -285,9 +276,6 @@ def mode_live(a):
 
     try:
         verifyLiveLink(link, getattr(a, "legacy_firmware", False))
-        control._event("session", time.monotonic(), resolution=list(expectedSize), fps=a.fps,
-                       home=[a.home_x, a.home_y], rimHeight=a.target_z,
-                       calibration=a.calib, correction=a.correction)
         print("Learning background... keep the zone empty for ~2 s. Press q (with --show) or Ctrl+C to quit.")
         while True:
             control.service()
@@ -301,9 +289,6 @@ def mode_live(a):
                     break
                 continue
             t, L, R, seq = r
-            if (L.shape[1::-1] != expectedSize or R.shape[1::-1] != expectedSize):
-                raise SystemExit(f"Camera frame size mismatch: left={L.shape[1::-1]}, right={R.shape[1::-1]}, "
-                                 f"expected={expectedSize}. Restart both feeds at the calibrated resolution.")
             if now - t > 0.15:
                 dbg_counts["stale_pair"] = dbg_counts.get("stale_pair", 0) + 1
                 control.accept(eng.tick(now), now)
@@ -322,14 +307,9 @@ def mode_live(a):
             now = time.monotonic()
             sent = control.accept(cmd, now)
             control.service(now)
-            if cmd is not None and cmd.kind == "target":
-                p = cmd.prediction
-                status = "DRY-RUN" if sent and link.dry_run else ("ACCEPTED" if sent else "REJECTED")
-                print(f"[throw {cmd.throwId}] {status} world=({p.x:+.3f},{p.y:+.3f},{p.z:.3f})m "
-                      f"robot=({cmd.x:+.3f},{cmd.y:+.3f})m ttl={cmd.ttl:.2f}s "
-                      f"sigma={cmd.sigma*100:.1f}cm | {control.lastReason}")
-            elif cmd is not None and (sent or a.verbose):
-                print(f"[cmd] {cmd.kind} | {control.lastReason}")
+            if cmd is not None and (sent or a.verbose):
+                print(f"[cmd] {cmd.kind} x={cmd.x:+.3f} y={cmd.y:+.3f} "
+                      f"ttl={cmd.ttl:.2f}s | {control.lastReason}")
             if raw_writer is not None:
                 raw_writer.submit(t, L, R)
             if rec:
@@ -412,9 +392,6 @@ def main():
                     help="time offset added to right-camera timestamps (measure with vision.sync_tool)")
     ap.add_argument("--swap", action="store_true", default=None, help="swap left/right camera roles")
     ap.add_argument("--fps", type=int)
-    ap.add_argument("--width", type=int, help="calibrated camera frame width")
-    ap.add_argument("--height", type=int, help="calibrated camera frame height")
-    ap.add_argument("--target-z", type=float, help="floor-to-basket-rim height in metres")
     ap.add_argument("--latency-s", type=float, help="camera->decision latency (see vision.latency_test)")
     ap.add_argument("--config", help=f"settings file (default {DEFAULT_PATH})")
     ap.add_argument("--home-x", type=float, help="robot home X in world frame (m)")
@@ -444,7 +421,6 @@ def main():
     a = ap.parse_args()
     st = load_settings(a.config)               # config/robot.json (if present) + defaults
     for name, value in (("left", st.left), ("right", st.right), ("fps", st.fps),
-                        ("width", st.width), ("height", st.height), ("target_z", st.target_z),
                         ("right_offset_ms", st.right_offset_ms), ("latency_s", st.latency_s),
                         ("home_x", st.home_x), ("home_y", st.home_y), ("calib", st.calib),
                         ("rig", st.rig), ("correction", st.correction), ("swap", st.swap),

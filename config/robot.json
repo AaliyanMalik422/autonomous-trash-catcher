@@ -9,10 +9,9 @@
   "latency_s": 0.12,
   "wifi_ip": "192.168.4.1",
   "wifi_port": 4210,
-  "home_x": 0,
-  "home_y": 0.6,
+  "home_x": 0.0,
+  "home_y": 0.69,
   "calib": "stereo_calib.npz",
   "rig": "rig.json",
-  "correction": null,
-  "target_z": 0.29
+  "correction": "calibration.json"
 }
