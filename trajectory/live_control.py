@@ -64,9 +64,11 @@ class LiveController:
 		if self.link.dry_run:
 			return (0.0, 0.0, 0.0, 0.0, 0.0)
 		odo, heading = self.link.odo, self.link.heading
-		if odo is None or heading is None:
+		if odo is None or not 0 <= now - odo[4] <= 0.25:
 			return None
-		if not (0 <= now - odo[4] <= 0.25 and 0 <= now - heading[1] <= 0.25):
+		if getattr(self.link, "legacyFirmware", False):
+			return (*odo[:4], None)  # original firmware does not transmit heading
+		if heading is None or not 0 <= now - heading[1] <= 0.25:
 			return None
 		return (*odo[:4], heading[0])
 
@@ -79,15 +81,17 @@ class LiveController:
 			self.lastReason = "waiting for fresh robot pose"
 			return False
 		x, y, vx, vy, theta = pose
-		theta = (theta + math.pi) % (2 * math.pi) - math.pi
-		atHome = math.hypot(x, y) <= 0.025 and abs(theta) <= 0.08 and math.hypot(vx, vy) <= 0.06
+		legacy = theta is None
+		headingReady = legacy or abs((theta + math.pi) % (2 * math.pi) - math.pi) <= 0.08
+		atHome = math.hypot(x, y) <= 0.025 and headingReady and math.hypot(vx, vy) <= 0.06
 		if not atHome:
 			self.homeSince = None
 			self.lastReason = "returning home"
 			return False
 		if self.homeSince is None:
 			self.homeSince = now
-		ready = self.link.dry_run or now - self.homeSince >= 0.10
+		# Legacy HOME realigns the chassis internally, but heading cannot be verified.
+		ready = self.link.dry_run or now - self.homeSince >= (1.5 if legacy else 0.10)
 		if ready:
 			self.lastReason = "ready"
 			if self.pending is not None and self.pending.kind == "home":
@@ -128,7 +132,9 @@ class LiveController:
 			if pose is None:
 				return self._reject(command, "no fresh robot pose", now)
 			x, y, vx, vy, theta = pose
-			minimum = minimumTravelTime(x, y, theta, command.x, command.y)
+			# Without heading telemetry, use an optimistic distance-only bound.
+			minimum = (max(0.0, math.hypot(command.x - x, command.y - y) - 0.02) / 1.2
+			           if theta is None else minimumTravelTime(x, y, theta, command.x, command.y))
 			command.reachable = remaining >= minimum
 			if not command.reachable:
 				return self._reject(command, "insufficient flight time", now)
@@ -163,6 +169,10 @@ class LiveController:
 				from .pipeline import Command
 				self.accept(Command("stop", throwId=command.throwId), now)
 				return
+			if getattr(self.link, "legacyFirmware", False):
+				if now - self.lastSend >= 0.05 and self.link.pos(command.x, command.y):
+					self.lastSend = now
+				return
 			ack = self.link.catchAck
 			acknowledged = ack is not None and ack[0] == command.throwId and ack[1] >= self.changedAt
 			interval = 0.10 if acknowledged else 0.04
@@ -177,7 +187,10 @@ class LiveController:
 			if command.kind == "stop" and self.link.ackTimes.get("STOP", -math.inf) >= self.changedAt:
 				return
 			if now - self.lastSend >= interval:
-				self.link.endCatch(self.cancelledId)
-				ok = self.link.home(self.cancelledId) if command.kind == "home" else self.link.stop(self.cancelledId)
+				if getattr(self.link, "legacyFirmware", False):
+					ok = self.link.home() if command.kind == "home" else self.link.stop()
+				else:
+					self.link.endCatch(self.cancelledId)
+					ok = self.link.home(self.cancelledId) if command.kind == "home" else self.link.stop(self.cancelledId)
 				if ok:
 					self.lastSend = now

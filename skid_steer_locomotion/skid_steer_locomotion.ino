@@ -7,9 +7,9 @@
  *       time, and an idle browser socket froze it for seconds -> 'no link'. This one cannot freeze.
  * PC LINK: the computer (OpenCV / trajectory code) talks to the car over WiFi (UDP port 4210)
  * with the same text commands as the serial firmware:
- *     <VEL,vx,vy,w>  <POS,x,y>  <CATCH,id,x,y,remaining_ms>  <HOME[,id]>  <STOP[,id]>  <ZERO>  <PING>
+ *     <VEL,vx,vy,w>  <POS,x,y>  <HOME>  <STOP>  <ZERO>  <PING>
  *   x right [m], y forward [m] (relative to the ZERO point), w [rad/s] CCW. vx is ignored.
- *   Replies: <ACK,CMD>, <ACK,CATCH,id>, <CAPS,CATCH1>, <ODO,x,y,vx,vy,theta> every 50 ms.
+ *   Replies: <ACK,CMD> and <ODO,x,y,vx,vy> every 50 ms to whoever sent the last command.
  *   Position control: if the target is near the car's own driving line it just drives
  *   forward/back; otherwise it turns toward it (reverse allowed) and drives.
  * The phone arrow-button page still works for manual driving.
@@ -52,8 +52,6 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <esp_http_server.h>
-#include "position_control.hpp"
-#include "catch_deadline.hpp"
 
 // ============================ CONFIGURATION =================================
 
@@ -97,18 +95,12 @@ constexpr uint32_t CMD_TIMEOUT_MS    = 250;    // no command for this long -> ra
 
 // ---- Position control (<POS,x,y>) ----
 constexpr float    POS_TOL_M       = 0.02f;   // arrived when closer than this
-constexpr float    LAT_TOL_M       = 0.11f;   // maximum approach corridor; narrows near target, never an arrival tolerance
+constexpr float    LAT_TOL_M       = 0.11f;   // target within +/-11cm of car line -> drive straight immediately
 constexpr float    POS_MAX_V       = 1.20f;   // m/s while going to a point (full MAX_WHEEL_MPS)
 constexpr float    POS_MAX_W       = 5.0f;    // rad/s while turning toward a point
 constexpr float    K_HEAD          = 6.0f;    // turn rate per radian of heading error
 constexpr float    HEAD_DRIVE_RAD  = 1.05f;   // curve while moving below ~60 deg instead of pausing to spin in place
 constexpr uint32_t POS_TIMEOUT_MS  = 4000;    // no new <POS>/<HOME> for this long -> stop
-constexpr PositionControlConfig POSITION_CONTROL = {
-	POS_TOL_M, LAT_TOL_M, 0.025f, POS_MAX_V, POS_MAX_W,
-	K_HEAD, HEAD_DRIVE_RAD, 0.80f * MAX_LIN_DECEL, 0.08f
-};
-// Usable opening assumes its center is over the odometry origin, long side forward.
-constexpr CatchArea CATCH_AREA = {0.05f, 0.10f}; // leaves 4 cm side / 4.5 cm length margin in the 18 x 29 cm opening
 constexpr float KP = 0.6f;
 constexpr float KI = 4.0f;
 constexpr float I_LIMIT = 0.5f;
@@ -173,7 +165,6 @@ static float odoVx = 0, odoVy = 0;
 static float posTx = 0, posTy = 0;
 static uint32_t lastPosMs = 0;
 static volatile bool posAlignHome = false;
-static CatchState catchState = {0, 0, false, false}; // protected by stateMux; cancelled IDs stay closed
 static volatile bool binBusy = false;      // true while a dump sequence runs (car is held still)
 
 static float integ[NUM_SIDES]    = {0};
@@ -258,15 +249,52 @@ static void slewScalar(float &c, float t, float maxRate, float dt) {
 // ============================ CONTROL STEP ==================================
 
 static float wrapPi(float a) {
-	return wrapMotionAngle(a);
+  while (a >  PI) a -= 2.0f * PI;
+  while (a < -PI) a += 2.0f * PI;
+  return a;
 }
 
-// Use one pose snapshot. Forward = (-sin heading, cos heading).
-static void positionStep(float dx, float dy, float heading, bool alignHome, bool catching, float &outY, float &outW) {
-	const PositionMotion motion = positionMotion(dx, dy, heading, alignHome, POSITION_CONTROL,
-		catching ? &CATCH_AREA : nullptr);
-	outY = motion.forward;
-	outW = motion.turn;
+// Sets outY / outW to move toward (tx, ty). Forward = (-sin th, cos th).
+static void positionStep(float tx, float ty, bool alignHome, float &outY, float &outW) {
+  const float dx = tx - odoX, dy = ty - odoY;
+  const float c = cosf(odoTh), s = sinf(odoTh);
+  const float proj = -dx * s + dy * c;     // distance along the car's forward axis
+  const float lat  =  dx * c + dy * s;     // distance along the car's right axis
+  const float dist = sqrtf(dx * dx + dy * dy);
+
+  const float aBrake = 0.80f * MAX_LIN_DECEL;
+  const float latTol = alignHome ? 0.025f : LAT_TOL_M;
+  const float closeR = alignHome ? 0.05f  : 0.10f;
+  const bool arrived = (dist < POS_TOL_M) || ((fabsf(lat) < latTol || dist < closeR) && fabsf(proj) < POS_TOL_M);
+  if (arrived) {
+    if (alignHome) {
+      const float thErr = wrapPi(-odoTh);
+      if (fabsf(thErr) > 0.08f) {
+        outY = 0;
+        outW = constrain(K_HEAD * thErr, -POS_MAX_W, POS_MAX_W);
+        return;
+      }
+    }
+    outY = 0; outW = 0;
+    return;
+  }
+
+  if (fabsf(lat) < latTol || dist < closeR) {
+    // On the car's line (or very close): drive straight, forward or reverse
+    const float v = fminf(POS_MAX_V, sqrtf(2.0f * aBrake * fabsf(proj)));
+    outY = (proj >= 0) ? v : -v;
+    outW = 0;
+    return;
+  }
+
+  // Off the line: turn toward the target (reverse allowed), curving in once within HEAD_DRIVE_RAD
+  const float bearing = atan2f(-dx, dy);
+  float err = wrapPi(bearing - odoTh);
+  float dir = 1.0f;
+  if (fabsf(err) > PI / 2) { err = wrapPi(err + PI); dir = -1.0f; }
+  outW = constrain(K_HEAD * err, -POS_MAX_W, POS_MAX_W);
+  if (fabsf(err) > HEAD_DRIVE_RAD) outY = 0;
+  else outY = dir * fminf(POS_MAX_V, sqrtf(2.0f * aBrake * dist)) * (1.0f - 0.4f * fabsf(err) / HEAD_DRIVE_RAD);
 }
 
 static void controlStep(float dt) {
@@ -287,19 +315,11 @@ static void controlStep(float dt) {
   odoX  += -dS * sinf(thMid);
   odoY  +=  dS * cosf(thMid);
   odoTh = wrapPi(odoTh + dTh);
-  const uint32_t nowMs = millis();
-  if (binBusy || expireCatch(catchState, nowMs)
-      || (mode == MODE_POS && nowMs - lastPosMs > POS_TIMEOUT_MS)) {
-    cancelCatch(catchState);
-    mode = MODE_VEL;
-    tgtY = tgtW = 0;
-    lastCmdMs = nowMs;
-  }
+  if (binBusy) { mode = MODE_VEL; tgtY = tgtW = 0; lastCmdMs = millis(); }
   const Mode curMode = mode;
   const float snapTx = posTx, snapTy = posTy;
-  const float snapX = odoX, snapY = odoY, snapTh = odoTh;
+  const uint32_t posMs = lastPosMs;
   const bool snapAlignHome = posAlignHome;
-  const bool snapCatching = catchState.active;
   portEXIT_CRITICAL(&stateMux);
 
   const float sideMps[NUM_SIDES] = { dL / dt, dR / dt };
@@ -307,8 +327,14 @@ static void controlStep(float dt) {
   // 1) Position mode computes the velocity target locally without racing Core 0 state
   float ty = 0, tw = 0;
   if (curMode == MODE_POS) {
-    positionStep(snapTx - snapX, snapTy - snapY, snapTh, snapAlignHome, snapCatching, ty, tw);
-    desaturate(ty, tw);
+    if (millis() - posMs > POS_TIMEOUT_MS) {
+      portENTER_CRITICAL(&stateMux);
+      mode = MODE_VEL;
+      portEXIT_CRITICAL(&stateMux);
+    } else {
+      positionStep(snapTx, snapTy, snapAlignHome, ty, tw);
+      desaturate(ty, tw);
+    }
   } else {
     // Failsafe: stale velocity command -> target zero (still decelerates through the limiter)
     portENTER_CRITICAL(&stateMux);
@@ -346,10 +372,8 @@ static void controlStep(float dt) {
 
   // 5) Filtered world-frame velocity for <ODO>
   const float vf = 0.5f * (measNorm[LEFT] + measNorm[RIGHT]) * MAX_WHEEL_MPS;
-  portENTER_CRITICAL(&stateMux);
   odoVx = -vf * sinf(odoTh);
   odoVy =  vf * cosf(odoTh);
-  portEXIT_CRITICAL(&stateMux);
 }
 
 // ================================ PUBLIC API ================================
@@ -390,12 +414,9 @@ void motionUpdate() {
  */
 void moveRobot(float x_velocity, float y_velocity, float rotation_speed) {
   (void)x_velocity;
-  if (!isfinite(y_velocity) || !isfinite(rotation_speed)) return;
   desaturate(y_velocity, rotation_speed);
   portENTER_CRITICAL(&stateMux);
   if (binBusy) { y_velocity = 0; rotation_speed = 0; }
-  mode = MODE_VEL;
-  cancelCatch(catchState);
   tgtY = y_velocity; tgtW = rotation_speed;
   lastCmdMs = millis();
   portEXIT_CRITICAL(&stateMux);
@@ -809,92 +830,43 @@ static void sendTo(const char *msg) {
 
 // body = text between '<' and '>' e.g. "POS,0.30,0.00"
 static void handleCmd(char *body) {
-	char *fields[5];
-	const int fieldCount = splitMotionFields(body, fields, 5);
-	if (fieldCount < 1) return;
-	const char *cmd = fields[0];
-	if (!strcmp(cmd, "CATCH")) {
-		CatchPacket packet;
-		if (!parseCatchPacket(fields, fieldCount, packet)) return;
-		const uint32_t now = millis();
-		portENTER_CRITICAL(&stateMux);
-		const bool available = !binBusy;
-		const CatchUpdate result = available
-			? updateCatch(catchState, packet.throwId, packet.remainingMs, now) : catchRejected;
-		if (result == catchAccepted) {
-			posTx = packet.x;
-			posTy = packet.y;
-			posAlignHome = false;
-			lastPosMs = now;
-			mode = MODE_POS;
-		} else if (result == catchExpired) {
-			mode = MODE_VEL;
-			tgtY = tgtW = 0;
-			lastCmdMs = now;
-		}
-		portEXIT_CRITICAL(&stateMux);
-		if (result == catchAccepted) {
-			char reply[40];
-			snprintf(reply, sizeof(reply), "<ACK,CATCH,%lu>\n", (unsigned long)packet.throwId);
-			sendTo(reply);
-		}
-		return;
-	}
-	if (!strcmp(cmd, "HOME") || !strcmp(cmd, "STOP")) {
-		uint32_t throwId = 0;
-		if (fieldCount > 2 || (fieldCount == 2
-			&& (!parseMotionUnsigned(fields[1], throwId) || throwId == 0))) return;
-		const uint32_t now = millis();
-		portENTER_CRITICAL(&stateMux);
-		const bool accepted = fieldCount == 1 || closeCatchForId(catchState, throwId, now);
-		if (accepted) {
-			cancelCatch(catchState);
-			if (!strcmp(cmd, "HOME")) {
-				posTx = posTy = 0;
-				posAlignHome = true;
-				lastPosMs = now;
-				mode = MODE_POS;
-			} else {
-				mode = MODE_VEL;
-				tgtY = tgtW = 0;
-				lastCmdMs = now;
-			}
-		}
-		portEXIT_CRITICAL(&stateMux);
-		if (accepted) {
-			char reply[32];
-			snprintf(reply, sizeof(reply), "<ACK,%s>\n", cmd);
-			sendTo(reply);
-		}
-		return;
-	}
-	const int n = fieldCount - 1;
-	if (n > 3) return;
+  char *cmd = strtok(body, ",");
+  if (!cmd) return;
   float a[3] = {0, 0, 0};
-	for (int i = 0; i < n; i++) {
-		if (!parseMotionFloat(fields[i + 1], a[i])) return;
-	}
-	if ((!strcmp(cmd, "VEL") && n != 3) || (!strcmp(cmd, "POS") && n != 2)) return;
-	if ((!strcmp(cmd, "ZERO") || !strcmp(cmd, "PING")) && n != 0) return;
+  int n = 0;
+  char *t;
+  while (n < 3 && (t = strtok(nullptr, ","))) a[n++] = (float)atof(t);
 
   if (!strcmp(cmd, "VEL")) {                 // <VEL,vx,vy,w>   vx ignored (no strafing)
+    portENTER_CRITICAL(&stateMux);
+    mode = MODE_VEL;
+    portEXIT_CRITICAL(&stateMux);
     moveRobot(0.0f, a[1], a[2]);
   } else if (!strcmp(cmd, "POS")) {          // <POS,x,y> relative to ZERO point
     portENTER_CRITICAL(&stateMux);
-    cancelCatch(catchState);
     posTx = a[0]; posTy = a[1];
     posAlignHome = false;
     lastPosMs = millis();
     mode = MODE_POS;
     portEXIT_CRITICAL(&stateMux);
+  } else if (!strcmp(cmd, "HOME")) {
+    portENTER_CRITICAL(&stateMux);
+    posTx = 0; posTy = 0;
+    posAlignHome = true;
+    lastPosMs = millis();
+    mode = MODE_POS;
+    portEXIT_CRITICAL(&stateMux);
+  } else if (!strcmp(cmd, "STOP")) {
+    portENTER_CRITICAL(&stateMux);
+    mode = MODE_VEL;
+    portEXIT_CRITICAL(&stateMux);
+    moveRobot(0.0f, 0.0f, 0.0f);
   } else if (!strcmp(cmd, "ZERO")) {
     portENTER_CRITICAL(&stateMux);
     odoX = 0; odoY = 0; odoTh = 0;
     mode = MODE_VEL;
-    resetCatch(catchState);
     posTx = 0; posTy = 0; posAlignHome = false;
     tgtY = 0; tgtW = 0;
-    lastCmdMs = millis();
     portEXIT_CRITICAL(&stateMux);
   } else if (!strcmp(cmd, "DUMP")) {          // <DUMP> -> <DUMP,STARTED|BUSY|MOVING|BLOCKED>, later <DUMP,DONE>
     const uint8_t r = binStartDump();
@@ -919,9 +891,7 @@ static void handleCmd(char *body) {
       sv[1].tgt = o ? GATE_L_OPEN : GATE_L_CLOSED;
       sv[2].tgt = o ? GATE_R_OPEN : GATE_R_CLOSED;
     }
-  } else if (!strcmp(cmd, "PING")) {
-    sendTo("<CAPS,CATCH1>\n");
-  } else {
+  } else if (strcmp(cmd, "PING") != 0) {
     return;                                  // unknown command: ignore
   }
   char reply[40];
@@ -949,7 +919,7 @@ static void pollUdp() {
       }
     } else {                                 // legacy "y,w" (normalised -1..1)
       float y, w;
-      if (sscanf(buf, "%f,%f", &y, &w) == 2) applyDrive(y, w);
+      if (sscanf(buf, "%f,%f", &y, &w) == 2) { mode = MODE_VEL; applyDrive(y, w); }
     }
     n = udp.parsePacket();
   }
@@ -1100,11 +1070,8 @@ void loop() {
     static uint32_t tOdo = 0;
     if (millis() - tOdo >= 50) {
       tOdo = millis();
-      char b[96];
-      portENTER_CRITICAL(&stateMux);
-      const float x = odoX, y = odoY, vx = odoVx, vy = odoVy, heading = odoTh;
-      portEXIT_CRITICAL(&stateMux);
-      snprintf(b, sizeof(b), "<ODO,%.3f,%.3f,%.3f,%.3f,%.4f>\n", x, y, vx, vy, heading);
+      char b[80];
+      snprintf(b, sizeof(b), "<ODO,%.3f,%.3f,%.3f,%.3f>\n", odoX, odoY, odoVx, odoVy);
       sendTo(b);
     }
   }

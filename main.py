@@ -198,7 +198,7 @@ def mode_replay(a):
     run_packets(pk, build_engine(a), make_link(a, force_dry_run=not a.realtime), realtime=a.realtime)
 
 
-def verifyLiveLink(link):
+def verifyLiveLink(link, allowLegacy=False):
     if link.dry_run:
         link.zero()
         return
@@ -210,21 +210,26 @@ def verifyLiveLink(link):
         if now - lastPing >= 0.15:
             link.ping()
             lastPing = now
-        if link.ackTimes.get("PING", 0.0) >= started and "CATCH1" in link.capabilities:
+        if link.ackTimes.get("PING", 0.0) >= started and ("CATCH1" in link.capabilities or allowLegacy):
             break
         time.sleep(0.01)
     if link.ackTimes.get("PING", 0.0) < started:
         raise SystemExit("No ESP32 reply. Connect to Trashy Wi-Fi; no motion target was sent.")
-    if "CATCH1" not in link.capabilities:
-        raise SystemExit("ESP32 firmware is older than the interception fix. Upload "
-                         "skid_steer_locomotion/skid_steer_locomotion.ino, then run this command again.")
+    legacy = "CATCH1" not in link.capabilities
+    if legacy and not allowLegacy:
+        raise SystemExit("Original ESP32 firmware detected. Use --legacy-firmware for supervised "
+                         "operation with the restored POS/HOME/STOP protocol.")
+    link.legacyFirmware = legacy
+    if legacy:
+        print("[warn] Original firmware: Python enforces the deadline; no firmware catch watchdog "
+              "or heading telemetry. Keep the robot supervised and the floor clear.")
     for attempt in range(3):
         sentAt = time.monotonic()
         link.zero()
         deadline = sentAt + 0.25
         while time.monotonic() < deadline:
             if link.ackTimes.get("ZERO", 0.0) >= sentAt:
-                print("[init] ESP32 CATCH1 verified; home coordinate zeroed")
+                print("[init] ESP32 " + ("legacy POS" if legacy else "CATCH1") + " verified; home coordinate zeroed")
                 return
             time.sleep(0.01)
     raise SystemExit("ESP32 did not acknowledge ZERO; no motion target was sent.")
@@ -279,7 +284,7 @@ def mode_live(a):
     frameCount, rateStarted, processedFps = 0, time.monotonic(), 0.0
 
     try:
-        verifyLiveLink(link)
+        verifyLiveLink(link, getattr(a, "legacy_firmware", False))
         control._event("session", time.monotonic(), resolution=list(expectedSize), fps=a.fps,
                        home=[a.home_x, a.home_y], rimHeight=a.target_z,
                        calibration=a.calib, correction=a.correction)
@@ -369,7 +374,8 @@ def mode_live(a):
     except KeyboardInterrupt:
         pass
     finally:
-        link.endCatch(max(control.cancelledId, eng._throwId))
+        if not getattr(link, "legacyFirmware", False):
+            link.endCatch(max(control.cancelledId, eng._throwId))
         link.close()
         if dbg_counts:
             print("[diag] stereo summary:", dbg_counts)
@@ -395,6 +401,8 @@ def main():
                     help="compatibility flag (Wi-Fi UDP is always active in --live)")
     ap.add_argument("--wifi-port", type=int, help="skid-steer UDP port (default 4210)")
     ap.add_argument("--dry-run", action="store_true", help="print commands instead of sending")
+    ap.add_argument("--legacy-firmware", action="store_true",
+                    help="explicitly allow original POS firmware; host-side deadline only, supervised use")
     ap.add_argument("--calib")
     ap.add_argument("--rig", help="JSON with cam_height_m, pitch_deg, cam_x_m, cam_y_m")
     ap.add_argument("--correction", help="calibration.json from trajectory.calibration fit")

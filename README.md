@@ -4,11 +4,15 @@ An end-to-end stereo-vision and embedded robotics system that tracks thrown ligh
 
 > For a deep dive into calibrated parameters, tuning history, and engineering notes, see [IMPLEMENTATION.md](IMPLEMENTATION.md).
 
-> **Interception deployment:** pull `main` and upload the entire updated
-> `skid_steer_locomotion/` sketch folder to the ESP32 (including its `.hpp` headers).
-> Live mode requires the `CATCH1` firmware.
-> Software tests and the ESP32 build pass; physical catching after this update
-> still needs verification on the robot.
+> **Exhibition Wi-Fi rollback:** the ESP32 sketch on `main` is restored verbatim
+> from `0c8c061`. Upload it, verify the Trashy access point, and run
+> `python3 main.py --live --legacy-firmware --log-throws --show` for supervised
+> operation. Original firmware uses POS/HOME/STOP; it lacks the newer onboard
+> catch deadline and heading telemetry. Keep the floor clear and supervise all
+> movement; Python stops pursuit at its deadline. The newer CATCH1 sketch remains
+> in commit `cc2ff03` and can still be used with normal live mode.
+> Wi-Fi startup is unchanged between versions; rollback does not establish that
+> a power or boot failure is resolved.
 >
 > **Exhibition profile:** 640x480 at 30 FPS, home Y = 0.60 m, measured
 > floor-to-rim height = 0.29 m. Start with `CAM_SIZE=640x480 CAM_FPS=30 BITRATE=2M ./start_cameras.sh`.
@@ -109,8 +113,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32 skid_steer_locomotion
 arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 skid_steer_locomotion
 ```
 
-Build verified with core 3.3.13. Keep both `.hpp` files beside the sketch; upload
-the whole sketch folder. Live startup verifies `CATCH1` support before enabling targets.
+Build with core 3.3.13. Use `--legacy-firmware` for the restored original sketch.
 
 ---
 
@@ -129,7 +132,7 @@ the whole sketch folder. Live startup verifies `CATCH1` support before enabling 
    *(Add `--move-test` only with clear floor space to run a `30 cm` forward-and-return odometry test.)*
 4. **Run live autonomous catching:**
    ```bash
-   python3 main.py --live --log-throws --show
+   python3 main.py --live --legacy-firmware --log-throws --show
    ```
    Keep the throwing zone empty during background warmup and wait for `ready`.
    Use compact paper balls and nearby throws with enough flight time for the needed
