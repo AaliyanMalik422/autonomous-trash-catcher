@@ -39,6 +39,7 @@ class LiveController:
 		self.homeSince = None
 		self.lastReason = "waiting for robot pose"
 		self.eventPath = eventPath
+		self.session = str(time.time_ns())
 		if eventPath:
 			os.makedirs(os.path.dirname(eventPath) or ".", exist_ok=True)
 
@@ -47,10 +48,17 @@ class LiveController:
 			return
 		try:
 			with open(self.eventPath, "a") as file:
-				file.write(json.dumps({"event": kind, "time": now, **values}) + "\n")
+				file.write(json.dumps({"event": kind, "time": now, "session": self.session,
+				                       "dry_run": self.link.dry_run, **values}) + "\n")
 		except OSError as error:
 			print(f"[warn] event logging disabled: {error}")
 			self.eventPath = None
+
+	def _targetDetails(self, command):
+		p = command.prediction
+		return {"target": [command.x, command.y], "clamped": command.clamped,
+		        "ttl": command.ttl, "sigma": command.sigma,
+		        "prediction_world": [p.x, p.y, p.z] if p is not None else None}
 
 	def pose(self, now):
 		if self.link.dry_run:
@@ -98,7 +106,7 @@ class LiveController:
 			self.service(now)
 		self.lastReason = reason
 		self._event("rejected", now, reason=reason, throwId=command.throwId,
-		            target=[command.x, command.y], ttl=command.ttl)
+		            **self._targetDetails(command))
 		return False
 
 	def accept(self, command, now=None):
@@ -141,9 +149,8 @@ class LiveController:
 		self.changedAt = now
 		self.lastSend = -math.inf
 		self.service(now)
-		self._event(command.kind, now, throwId=command.throwId, target=[command.x, command.y],
-		            deadline=self.deadline, sigma=command.sigma,
-		            pose=self.pose(now))
+		self._event(command.kind, now, throwId=command.throwId, deadline=self.deadline,
+		            pose=self.pose(now), **self._targetDetails(command))
 		return True
 
 	def service(self, now=None):
